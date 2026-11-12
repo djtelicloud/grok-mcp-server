@@ -3696,19 +3696,30 @@ class PublicStateStore:
         self,
         mission_id: str,
         envelope_version: int,
-        lease_token: str,
-        lease_generation: int,
+        lease_token: str | None = None,
+        lease_generation: int | None = None,
     ) -> bool:
         """Record deployment envelope version; never raise mission caps here."""
         now = utc_now()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT envelope_version, package_json FROM missions "
-                "WHERE mission_id=? AND lease_token=? AND lease_generation=? "
-                "AND status NOT IN ('complete','failed','budget_exhausted','cancelled')",
-                (mission_id, lease_token, int(lease_generation)),
-            ).fetchone()
+            if lease_token is not None or lease_generation is not None:
+                if lease_token is None or lease_generation is None:
+                    connection.rollback()
+                    return False
+                row = connection.execute(
+                    "SELECT envelope_version, package_json FROM missions "
+                    "WHERE mission_id=? AND lease_token=? AND lease_generation=? "
+                    "AND status NOT IN ('complete','failed','budget_exhausted','cancelled')",
+                    (mission_id, lease_token, int(lease_generation)),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT envelope_version, package_json FROM missions "
+                    "WHERE mission_id=? "
+                    "AND status NOT IN ('complete','failed','budget_exhausted','cancelled')",
+                    (mission_id,),
+                ).fetchone()
             if row is None:
                 connection.rollback()
                 return False
@@ -3719,24 +3730,41 @@ class PublicStateStore:
             except json.JSONDecodeError:
                 package = {}
             package["bound_envelope_version"] = new_v
-            updated = connection.execute(
-                """
-                UPDATE missions
-                SET envelope_version=?, package_json=?, updated_at=?
-                WHERE mission_id=? AND lease_token=? AND lease_generation=?
-                  AND status NOT IN ('complete','failed','budget_exhausted','cancelled')
-                """,
-                (
-                    new_v,
-                    json.dumps(
-                        redact_json_value(package), separators=(",", ":"), default=str
-                    ),
-                    now,
-                    mission_id,
-                    lease_token,
-                    int(lease_generation),
-                ),
+            encoded_pkg = json.dumps(
+                redact_json_value(package), separators=(",", ":"), default=str
             )
+            if lease_token is not None and lease_generation is not None:
+                updated = connection.execute(
+                    """
+                    UPDATE missions
+                    SET envelope_version=?, package_json=?, updated_at=?
+                    WHERE mission_id=? AND lease_token=? AND lease_generation=?
+                      AND status NOT IN ('complete','failed','budget_exhausted','cancelled')
+                    """,
+                    (
+                        new_v,
+                        encoded_pkg,
+                        now,
+                        mission_id,
+                        lease_token,
+                        int(lease_generation),
+                    ),
+                )
+            else:
+                updated = connection.execute(
+                    """
+                    UPDATE missions
+                    SET envelope_version=?, package_json=?, updated_at=?
+                    WHERE mission_id=?
+                      AND status NOT IN ('complete','failed','budget_exhausted','cancelled')
+                    """,
+                    (
+                        new_v,
+                        encoded_pkg,
+                        now,
+                        mission_id,
+                    ),
+                )
             connection.commit()
             return int(updated.rowcount) == 1
 
@@ -3745,8 +3773,8 @@ class PublicStateStore:
         mission_id: str,
         *,
         envelope_version: int,
-        lease_token: str,
-        lease_generation: int,
+        lease_token: str | None = None,
+        lease_generation: int | None = None,
     ) -> bool:
         return bool(
             await self._write(
@@ -3754,7 +3782,7 @@ class PublicStateStore:
                 mission_id,
                 int(envelope_version),
                 lease_token,
-                int(lease_generation),
+                int(lease_generation) if lease_generation is not None else None,
             )
         )
 

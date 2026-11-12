@@ -288,14 +288,14 @@ async def test_public_boundary_no_remote_no_private_leak(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """5. Peer bind set <= {'router', 'text_generator', 'code'}, session-scoped
+    """5. Peer bind set <= {'router', 'text_generator', 'code', 'judge'}, session-scoped
     memory recall ('memory_used' boolean in receipt), and public boundary invariants.
     """
-    allowed_roles = {"router", "text_generator", "code"}
-    assert local_plane_loader.M2_PEER_ALLOWED_ROLES <= allowed_roles
-    assert gemmagrok_peer.PEER_ALLOWED_ROLES <= allowed_roles
+    allowed_roles = {"router", "text_generator", "code", "judge"}
+    assert local_plane_loader.M2_PEER_ALLOWED_ROLES == allowed_roles
+    assert gemmagrok_peer.PEER_ALLOWED_ROLES == allowed_roles
 
-    # Verify dogfood binds in SQLite never exceed {'router', 'text_generator', 'code'}
+    # Verify dogfood binds in SQLite never exceed {'router', 'text_generator', 'code', 'judge'}
     store = PublicStateStore(tmp_path / "m2-state.sqlite3")
     await store.health()
     rewrite = await store.rewrite_local_binds(
@@ -352,3 +352,123 @@ async def test_public_boundary_no_remote_no_private_leak(
     assert second["memory_used"] is True
     assert second["remote_fallback"] is False
     assert second["cost_usd"] == 0.0
+
+    judge_reply = await gemmagrok_peer.chat(
+        "Score candidate quality",
+        role="judge",
+    )
+    assert judge_reply["role"] == "judge"
+    assert judge_reply["floor_role"] == "judge"
+    assert judge_reply["contract"] == "model"
+    assert judge_reply["reason"] == "beats_null"
+    assert judge_reply["cost_usd"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_certified_judge_delegation_and_free_local_effort_adapter(
+    tmp_path: Path,
+) -> None:
+    """6. Certified 'judge' role resolves with contract='model', reason='beats_null',
+    free_local / effort_band adapter preserves explicit plane fail-closed semantics,
+    and touch_mission_envelope supports both lease-enforced and legacy callers.
+    """
+    import sqlite3
+
+    db_path = tmp_path / "judge-state.sqlite3"
+    store = PublicStateStore(db_path)
+    await store.initialize()
+
+    now = "2026-11-11T00:00:00+00:00"
+    with sqlite3.connect(db_path) as conn:
+        local_plane_loader.ensure_dogfood_min_roles(conn, family="gemma")
+        conn.execute(
+            """
+            INSERT INTO role_floors
+              (metric_id, role, family, filled, is_scaffold, floor_value, sample_n, updated_at)
+            VALUES ('judge:gemma:offline-min', 'judge', 'gemma', 1, 0, 0.85, 10, ?)
+            ON CONFLICT(metric_id) DO UPDATE SET filled=1, is_scaffold=0
+            """,
+            (now,),
+        )
+        conn.execute(
+            """
+            INSERT INTO promote_gates
+              (cert_id, role, metric_id, status, family, manifest_key, certified_at, payload_json)
+            VALUES ('cert-offline-judge-gemma', 'judge', 'judge:gemma:offline-min', 'certified', 'gemma', 'promote_gates', ?, '{}')
+            ON CONFLICT(cert_id) DO UPDATE SET status='certified'
+            """,
+            (now,),
+        )
+        report = local_plane_loader.rewrite_at_load(
+            conn,
+            [local_plane_loader.DiscoveredModel(model_id="ai/gemma3-qat:4B", raw_name="ai/gemma3-qat:4B")],
+        )
+        assert report.ready_candidate is True
+        delegation = local_plane_loader.resolve_peer_role_delegation(conn, "judge")
+        assert delegation["ok"] is True
+        assert delegation["role"] == "judge"
+        assert delegation["contract"] == "model"
+        assert delegation["reason"] == "beats_null"
+        assert delegation["certified"] is True
+        assert delegation["floor_role"] == "judge"
+        assert delegation["floor_metric_ids"] == ["judge:gemma:offline-min"]
+
+    catalogs = _ready_api_and_local_catalogs()
+    route_free = local_plane_loader.resolve_m2_plane_route(
+        "auto",
+        catalogs,
+        cost_tier="free_local",
+    )
+    assert route_free["resolved_plane"] == "local"
+    assert route_free["fallback_reason"] == "m2_cost_tier_local"
+
+    route_band = local_plane_loader.resolve_m2_plane_route(
+        "auto",
+        catalogs,
+        effort_band="none",
+    )
+    assert route_band["resolved_plane"] == "local"
+
+    with pytest.raises(RuntimeError, match="exhausted"):
+        local_plane_loader.resolve_m2_plane_route(
+            "api",
+            catalogs,
+            cost_tier="free_local",
+            budget_exhausted=True,
+            budget_reason="caller budget exhausted",
+        )
+
+    # Verify touch_mission_envelope supports both legacy (1-kwarg) and lease-enforced (3-kwarg) calls
+    await store.create_mission(
+        "m-env-1",
+        job_id="j-env-1",
+        acceptance_hash="h-env-1",
+        acceptance_text="Return OK",
+        continue_token="a" * 32,
+        package={"task": "Return OK"},
+        lease_token="lease-tok-1",
+        lease_generation=1,
+        lease_expires_at="2099-01-01T00:00:00+00:00",
+    )
+    assert await store.touch_mission_envelope("m-env-1", envelope_version=2) is True
+    assert (
+        await store.touch_mission_envelope(
+            "m-env-1",
+            envelope_version=3,
+            lease_token="wrong-token",
+            lease_generation=1,
+        )
+        is False
+    )
+    assert (
+        await store.touch_mission_envelope(
+            "m-env-1",
+            envelope_version=4,
+            lease_token="lease-tok-1",
+            lease_generation=1,
+        )
+        is True
+    )
+    loaded = await store.load_mission("m-env-1")
+    assert loaded is not None and loaded["envelope_version"] == 4
+

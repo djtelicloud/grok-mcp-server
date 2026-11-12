@@ -1278,8 +1278,74 @@ async def probe_runtime(
     return ProbeResult(runtime_up=False, errors=tuple(errors))
 
 
-M2_PEER_ALLOWED_ROLES: frozenset[str] = frozenset({"router", "text_generator", "code"})
+M2_PEER_ALLOWED_ROLES: frozenset[str] = frozenset(
+    {"router", "text_generator", "code", "judge"}
+)
 PEER_ALLOWED_ROLES: frozenset[str] = M2_PEER_ALLOWED_ROLES
+
+FREE_LOCAL_COST_TIERS: frozenset[str] = frozenset(
+    {"free_local", "local", "free", "zero", "offline"}
+)
+
+
+def resolve_peer_role_delegation(
+    conn: sqlite3.Connection,
+    role: str,
+    *,
+    model_id: str | None = None,
+    contract: str = "model",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Resolve certified peer role delegation (including 'judge') with receipt fields."""
+    role_norm = str(role or "").strip().lower()
+    if role_norm not in M2_PEER_ALLOWED_ROLES:
+        return {
+            "ok": False,
+            "role": role_norm,
+            "peer_allowed": False,
+            "contract": contract,
+            "reason": "role_not_allowed",
+            "certified": False,
+            "model_id": model_id,
+            "family": None,
+            "metric_id": None,
+            "cert_id": None,
+            "floor_role": role_norm,
+            "floor_metric_ids": [],
+        }
+
+    candidates = list_binds(conn, model_id=model_id, role=role_norm)
+    for bind in candidates:
+        if cert_fresh(conn, bind.cert_id, now=now):
+            return {
+                "ok": True,
+                "role": role_norm,
+                "peer_allowed": True,
+                "contract": contract,
+                "reason": "beats_null",
+                "certified": True,
+                "model_id": bind.model_id,
+                "family": bind.family,
+                "metric_id": bind.metric_id,
+                "cert_id": bind.cert_id,
+                "floor_role": role_norm,
+                "floor_metric_ids": [bind.metric_id] if bind.metric_id else [],
+            }
+
+    return {
+        "ok": False,
+        "role": role_norm,
+        "peer_allowed": True,
+        "contract": contract,
+        "reason": "no_floor",
+        "certified": False,
+        "model_id": model_id,
+        "family": None,
+        "metric_id": None,
+        "cert_id": None,
+        "floor_role": role_norm,
+        "floor_metric_ids": [],
+    }
 
 
 def resolve_m2_plane_route(
@@ -1291,6 +1357,7 @@ def resolve_m2_plane_route(
     metered_api_enabled: bool = True,
     prefer_local: bool = False,
     cost_tier: str | None = None,
+    effort_band: str | None = None,
     budget_exhausted: bool = False,
     budget_reason: str | None = None,
     allow_local_fallback: bool = False,
@@ -1303,7 +1370,7 @@ def resolve_m2_plane_route(
     - ``plane="auto"`` with ``fallback_policy="same_plane"`` fails closed on API
       budget exhaustion without crossing to ``"local"``.
     - ``plane="auto"`` with ``fallback_policy="cross_plane"`` (or ``prefer_local`` /
-      ``cost_tier="local"``) shifts to ready ``"local"`` when API budget is
+      ``cost_tier="free_local"|"local"``) shifts to ready ``"local"`` when API budget is
       exhausted, stamping ``degraded=True``, ``trigger="budget_exhausted"``, and
       ``fallback_reason="api_budget_exceeded"``.
     """
@@ -1315,6 +1382,7 @@ def resolve_m2_plane_route(
     )
     local_ready = bool((catalogs.get("local") or {}).get("ready"))
     tier = (cost_tier or "").strip().lower()
+    band = (effort_band or "").strip().lower()
 
     if requested == "cli":
         if requires_api:
@@ -1385,7 +1453,11 @@ def resolve_m2_plane_route(
         }
 
     # requested == "auto"
-    if local_ready and (prefer_local or tier in {"local", "free", "zero", "offline"}):
+    if local_ready and (
+        prefer_local
+        or tier in FREE_LOCAL_COST_TIERS
+        or (not tier and band in {"none", "minimal"})
+    ):
         return {
             "requested_plane": "auto",
             "resolved_plane": "local",

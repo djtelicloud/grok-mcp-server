@@ -3419,7 +3419,8 @@ async def _run_unified(
         and (catalogs.get("local") or {}).get("ready")
         and (
             prefer_local
-            or str(cost_tier or "").strip().lower() in {"local", "free", "zero", "offline"}
+            or str(cost_tier or "").strip().lower()
+            in {"free_local", "local", "free", "zero", "offline"}
         )
     ):
         resolved = "local"
@@ -3449,6 +3450,7 @@ async def _run_unified(
                 "medium": "medium",
                 "high": "high",
                 "xhigh": "high",
+                "extra-high": "high",
                 "max": "high",
             }
             return await _guarded_provider_call(
@@ -8283,6 +8285,8 @@ async def _local_op_invoke(
         out["floor_role"] = role
         metric_id = fit.get("metric_id")
         out["floor_metric_ids"] = [metric_id] if metric_id else []
+        if fit.get("cert_id"):
+            out.setdefault("contract", "model")
         return out
     except Exception as exc:
         return {
@@ -8331,6 +8335,7 @@ async def _local_op_role_fit(
                 "model_id": str(mid),
                 "metric_id": bind.get("metric_id"),
                 "cert_id": bind.get("cert_id"),
+                "contract": "model" if bind.get("cert_id") else None,
             }
     return {"fit": False, "reason": "no_floor", "role": role, "model_id": model_id}
 
@@ -8386,7 +8391,7 @@ def _local_role_model_score(
     embed_or_tiny = bool(_LOCAL_EMBED_OR_TINY_RE.search(low))
     function_router = "functiongemma" in low
     named_router = "router" in low and not function_router
-    if role == "text_generator":
+    if role in {"text_generator", "judge", "code"}:
         if embed_or_tiny:
             return (9, 0)
         if function_router or named_router:

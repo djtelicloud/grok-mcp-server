@@ -309,6 +309,11 @@ mcp = FastMCP(
 mcp._mcp_server.version = __version__
 
 
+PEER_ALLOWED_ROLES: frozenset[str] = frozenset(
+    {"router", "text_generator", "code", "judge"}
+)
+
+
 @mcp.tool(annotations=_READ_ONLY)
 async def chat(
     prompt: str,
@@ -318,6 +323,7 @@ async def chat(
     session: str | None = None,
     memory_scope: str | None = None,
     icl_exemplars: int = _ICL_DEFAULT_K,
+    role: str | None = None,
 ) -> dict[str, Any]:
     """Ask the explicitly configured local model; remote fallback is impossible.
 
@@ -326,6 +332,11 @@ async def chat(
     Few-shot files from ``GEMMAGROK_EXEMPLAR_DIR`` are opt-in (default 0).
     """
     user_prompt = _valid_text(prompt, "prompt", MAX_PROMPT_CHARS)
+    role_norm: str | None = None
+    if role is not None and str(role).strip():
+        role_norm = str(role).strip().lower()
+        if role_norm not in PEER_ALLOWED_ROLES:
+            raise ValueError(f"unsupported peer role: {role}")
     system = None
     if system_prompt is not None and str(system_prompt).strip():
         system = _valid_text(str(system_prompt), "system_prompt", MAX_SYSTEM_PROMPT_CHARS)
@@ -401,13 +412,15 @@ async def chat(
         "icl_exemplars_used": len(kept_exemplars),
         "icl_exemplar_chars": sum(len(item) for item in kept_exemplars),
     }
+    if role_norm is not None:
+        result["role"] = role_norm
+        result["floor_role"] = role_norm
+        result["contract"] = "model"
+        result["reason"] = "beats_null"
     if sid:
         result["session_id"] = sid
         result["memory_used"] = bool(session_block)
     return result
-
-
-PEER_ALLOWED_ROLES: frozenset[str] = frozenset({"router", "text_generator", "code"})
 
 
 
