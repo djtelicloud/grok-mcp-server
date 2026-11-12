@@ -472,3 +472,133 @@ async def test_certified_judge_delegation_and_free_local_effort_adapter(
     loaded = await store.load_mission("m-env-1")
     assert loaded is not None and loaded["envelope_version"] == 4
 
+
+@pytest.mark.asyncio
+async def test_stage1_p1_dynamic_auth_path_and_anon_rss_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """7. Dynamic _select_auth_path() rejects unlinked/missing files and falls back
+    to live linked auth.json; probe_local_combined_rss_mb() enforces anon-only RSS,
+    36,864 MB soft reserve, 49,152 MB hard ceiling, <=30s LKG cache, and never caches 0.0 MB.
+    """
+    from unigrok_public import grok_build
+
+    stale_auth = tmp_path / "stale_auth.json"
+    live_auth = tmp_path / "live_auth.json"
+    live_auth.write_text('{"token":"ok"}', encoding="utf-8")
+
+    # stale_auth does not exist -> is_readable_linked_file is False
+    assert grok_build.is_readable_linked_file(stale_auth) is False
+    assert grok_build.is_readable_linked_file(live_auth) is True
+
+    monkeypatch.setenv("UNIGROK_AUTH_PATH", str(live_auth))
+    monkeypatch.setattr(server, "AUTH_PATH", stale_auth)
+    # _select_auth_path dynamically skips stale_auth and picks live_auth
+    selected = server._select_auth_path()
+    assert selected == live_auth
+
+    # Test anon-only extraction from Docker stats JSON (excludes inactive_file cache)
+    stats_payload = {
+        "memory_stats": {
+            "usage": 10 * 1024 * 1024 * 1024,  # 10 GB total usage including file cache
+            "stats": {
+                "anon": 1536 * 1024 * 1024,  # 1536 MB anonymous memory
+                "inactive_file": 8 * 1024 * 1024 * 1024,
+            },
+        }
+    }
+    anon_mb = local_plane_loader._extract_anon_rss_mb_from_docker_stats(stats_payload)
+    assert anon_mb == pytest.approx(1536.0)
+
+    # Test probe_local_combined_rss_mb LKG cache and 0.0 MB / error fail-closed behavior
+    local_plane_loader.reset_local_rss_cache()
+    with pytest.raises(local_plane_loader.LocalRssProbeError):
+        local_plane_loader.probe_local_combined_rss_mb(
+            now=100.0,
+            fetcher=lambda: (0.0, {}),
+        )
+
+    good = local_plane_loader.probe_local_combined_rss_mb(
+        now=105.0,
+        fetcher=lambda: (4096.0, {"gemma": 4096.0}),
+    )
+    assert good["ok"] is True
+    assert good["combined_rss_mb"] == 4096.0
+    assert good["ceiling_mb"] == 49152.0
+    assert good["soft_reserve_mb"] == 36864.0
+    assert good["within_soft_reserve"] is True
+    assert good["within_hard_ceiling"] is True
+    assert good["accounting"] == "anon_only"
+    assert good["cached"] is False
+
+    # Error within 30s uses LKG cache instead of returning 0.0 MB
+    cached = local_plane_loader.probe_local_combined_rss_mb(
+        now=120.0,
+        fetcher=lambda: (_ for _ in ()).throw(RuntimeError("socket timeout")),
+    )
+    assert cached["ok"] is True
+    assert cached["combined_rss_mb"] == 4096.0
+    assert cached["cached"] is True
+
+    # Error after >30s TTL fails closed (never returns 0.0 MB)
+    with pytest.raises(local_plane_loader.LocalRssProbeError):
+        local_plane_loader.probe_local_combined_rss_mb(
+            now=140.0,
+            fetcher=lambda: (_ for _ in ()).throw(RuntimeError("socket timeout")),
+        )
+
+
+@pytest.mark.asyncio
+async def test_stage1_p1_readyz_swr_health_cache_under_50ms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """8. /readyz uses bounded 5s SWR _health_cache (p99 < 50ms) and preserves top-level workspace_context."""
+    calls = 0
+
+    async def fake_catalogs(*, refresh: bool = False) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return _ready_api_and_local_catalogs()
+
+    class HealthyState:
+        async def health(self) -> bool:
+            return True
+
+    monkeypatch.setattr(server, "_catalogs", fake_catalogs)
+    monkeypatch.setattr(server, "STATE", HealthyState())
+    monkeypatch.setattr(server, "is_cloudrun_runtime", lambda: False)
+
+    import time
+
+    t0 = time.monotonic()
+    r1 = await server.readyz(None)
+    r2 = await server.readyz(None)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert calls == 1, "Second readyz within 5s SWR window must hit _health_cache"
+    assert elapsed_ms < 50.0
+
+
+@pytest.mark.asyncio
+async def test_stage1_p1_organ_doors_preserve_workspace_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """9. Named organ doors preserve optional workspace_context and top-level self-description workspace_context."""
+    captured: list[dict[str, Any]] = []
+
+    async def fake_agent(**kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs)
+        return {"status": "complete", "text": "ok"}
+
+    monkeypatch.setattr(server, "agent", fake_agent)
+    await server.counsel("check diff", workspace_context="diff-A")
+    await server.ask("check diff", workspace_context="diff-B")
+    assert captured[0]["workspace_context"] == "diff-A"
+    assert captured[1]["workspace_context"] == "diff-B"
+    desc = server._live_self_description(_ready_api_and_local_catalogs())
+    assert desc["workspace_context"] == "explicit_bounded_redacted_courier_only"
+
+
+

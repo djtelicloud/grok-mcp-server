@@ -1,14 +1,61 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+def is_readable_linked_file(path: Path) -> bool:
+    """True only when *path* can be opened for reading and has ``st_nlink > 0``.
+
+    Defends against macOS VirtioFS single-file bind-mounts where an atomic host
+    ``rename()`` leaves the container mount attached to an unlinked inode
+    (``st_nlink == 0``) that passes ``Path.is_file()`` / ``stat()`` but raises
+    ``FileNotFoundError`` (``ENOENT``) on ``open()``.
+    """
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return bool(stat.S_ISREG(st.st_mode) and st.st_nlink > 0)
+    except OSError:
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def select_auth_path(explicit: Path | None = None) -> Path:
+    """Dynamically select the first live, openable, linked Grok CLI ``auth.json`` path."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(Path(explicit).expanduser())
+    env_raw = os.environ.get("UNIGROK_AUTH_PATH", "").strip()
+    if env_raw:
+        env_path = Path(env_raw).expanduser()
+        if env_path not in candidates:
+            candidates.append(env_path)
+    for fallback in (
+        Path.home() / ".grok" / "auth.json",
+        Path("/state/grok-home/auth.json"),
+        Path("/home/appuser/.grok/auth.json"),
+    ):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for candidate in candidates:
+        if is_readable_linked_file(candidate):
+            return candidate
+    return candidates[0] if candidates else (Path.home() / ".grok" / "auth.json")
 
 MAX_JSON_LINE_BYTES = 2_000_000
 # Grok Build >= 0.2.101 uses lowercase tool IDs; keep legacy PascalCase for older binaries.
@@ -219,7 +266,8 @@ class GrokBuildWorker:
         self._ready = False
 
     def _runtime_env(self) -> tuple[Path, dict[str, str]]:
-        if not self.auth_path.is_file():
+        active_auth = select_auth_path(self.auth_path)
+        if not is_readable_linked_file(active_auth):
             raise RuntimeError("Grok Build authentication is not initialized")
         self._runtime = tempfile.TemporaryDirectory(prefix="unigrok-build-acp-")
         root = Path(self._runtime.name)
@@ -265,7 +313,7 @@ class GrokBuildWorker:
                 "PWD": str(directories["work"]),
                 "TMPDIR": str(directories["tmp"]),
                 "GROK_HOME": str(directories["grok-home"]),
-                "GROK_AUTH_PATH": str(self.auth_path),
+                "GROK_AUTH_PATH": str(active_auth),
                 "XDG_CONFIG_HOME": str(directories["xdg-config"]),
                 "XDG_DATA_HOME": str(directories["xdg-data"]),
                 "XDG_CACHE_HOME": str(directories["xdg-cache"]),

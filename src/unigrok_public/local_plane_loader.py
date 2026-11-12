@@ -1520,3 +1520,254 @@ def resolve_m2_plane_route(
 
     raise RuntimeError("Neither Grok credential plane is ready")
 
+
+# ---------------------------------------------------------------------------
+# Generic local combined anon-only RSS guard (Stage 1 P1)
+# ---------------------------------------------------------------------------
+
+DEFAULT_LOCAL_COMBINED_RSS_CEILING_MB: float = 49152.0
+DEFAULT_LOCAL_SOFT_RESERVE_MB: float = 36864.0
+DEFAULT_LOCAL_RSS_CACHE_TTL_S: float = 30.0
+
+
+class LocalRssProbeError(RuntimeError):
+    """Raised when local combined anon-RSS probing fails closed with no fresh LKG cache."""
+
+
+_RSS_LKG_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "rss_mb": None,
+    "components": None,
+}
+
+
+def reset_local_rss_cache() -> None:
+    """Clear the process-local last-known-good anon RSS cache."""
+    _RSS_LKG_CACHE["ts"] = 0.0
+    _RSS_LKG_CACHE["rss_mb"] = None
+    _RSS_LKG_CACHE["components"] = None
+
+
+def _unix_socket_http_get_json(
+    sock_path: str, request_path: str, *, timeout_s: float = 0.25
+) -> Any:
+    import socket
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout_s)
+        s.connect(sock_path)
+        req = (
+            f"GET {request_path} HTTP/1.0\r\n"
+            "Host: localhost\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        s.sendall(req.encode("ascii"))
+        chunks: list[bytes] = []
+        while True:
+            buf = s.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+    raw = b"".join(chunks)
+    sep = raw.find(b"\r\n\r\n")
+    body = raw[sep + 4 :] if sep >= 0 else raw
+    return json.loads(body.decode("utf-8", errors="replace"))
+
+
+def _extract_anon_rss_mb_from_docker_stats(stats_payload: Mapping[str, Any]) -> float:
+    """Extract anonymous memory (MB) from Docker stats payload, excluding page cache."""
+    mem = stats_payload.get("memory_stats")
+    if not isinstance(mem, Mapping):
+        raise LocalRssProbeError("docker stats missing memory_stats")
+    inner_stats = mem.get("stats")
+    if isinstance(inner_stats, Mapping) and inner_stats.get("anon") is not None:
+        anon_bytes = float(inner_stats["anon"])
+        return max(0.0, anon_bytes / (1024.0 * 1024.0))
+    usage = mem.get("usage")
+    if usage is None:
+        raise LocalRssProbeError("docker stats missing memory_stats.stats.anon and usage")
+    cache_bytes = 0.0
+    if isinstance(inner_stats, Mapping):
+        cache_bytes = float(
+            inner_stats.get("inactive_file")
+            or inner_stats.get("file")
+            or inner_stats.get("cache")
+            or 0.0
+        )
+    return max(0.0, (float(usage) - cache_bytes) / (1024.0 * 1024.0))
+
+
+def _query_docker_sock_anon_rss_mb(
+    *,
+    socket_paths: Sequence[str] | None = None,
+    container_prefixes: Sequence[str] = ("gemma", "local-llm", "model-runner"),
+    timeout_s: float = 0.25,
+) -> tuple[float, dict[str, float]]:
+    import os
+
+    candidates: list[str] = []
+    if socket_paths:
+        candidates.extend(socket_paths)
+    else:
+        env_sock = os.environ.get("UNIGROK_DOCKER_SOCK", "").strip()
+        if env_sock:
+            candidates.append(env_sock)
+        candidates.extend(
+            [
+                str(Path.home() / ".docker" / "run" / "docker.sock"),
+                "/var/run/docker.sock",
+            ]
+        )
+    active_sock: str | None = None
+    for cand in candidates:
+        try:
+            if Path(cand).exists():
+                active_sock = cand
+                break
+        except OSError:
+            continue
+    if not active_sock:
+        raise LocalRssProbeError("no docker.sock available for anon RSS probe")
+
+    containers = _unix_socket_http_get_json(
+        active_sock, "/containers/json?all=0", timeout_s=timeout_s
+    )
+    if not isinstance(containers, list):
+        raise LocalRssProbeError("docker /containers/json did not return a list")
+
+    components: dict[str, float] = {}
+    total_mb = 0.0
+    prefixes_low = tuple(p.lower() for p in container_prefixes)
+    for item in containers:
+        if not isinstance(item, Mapping):
+            continue
+        cid = str(item.get("Id") or "")
+        names = [str(n).lstrip("/") for n in (item.get("Names") or []) if n]
+        image = str(item.get("Image") or "")
+        label = names[0] if names else cid[:12]
+        hay = f"{label} {image}".lower()
+        if not cid or not any(pref in hay for pref in prefixes_low):
+            continue
+        stats = _unix_socket_http_get_json(
+            active_sock,
+            f"/containers/{cid}/stats?stream=false&one-shot=true",
+            timeout_s=timeout_s,
+        )
+        if not isinstance(stats, Mapping):
+            continue
+        mb = _extract_anon_rss_mb_from_docker_stats(stats)
+        components[label] = round(mb, 2)
+        total_mb += mb
+    return total_mb, components
+
+
+def probe_local_combined_rss_mb(
+    *,
+    ceiling_mb: float | None = None,
+    soft_reserve_mb: float | None = None,
+    cache_ttl_s: float = DEFAULT_LOCAL_RSS_CACHE_TTL_S,
+    fail_closed: bool = True,
+    now: float | None = None,
+    fetcher: Any | None = None,
+) -> dict[str, Any]:
+    """Probe combined local-plane anonymous RSS (MB) with <=30s LKG cache.
+
+    Never caches ``0.0 MB`` on error. When the live probe errors or returns a
+    non-positive reading and no fresh LKG cache entry exists, raises
+    :class:`LocalRssProbeError` when ``fail_closed=True``.
+    """
+    import os
+
+    ts_now = time.monotonic() if now is None else float(now)
+    resolved_ceiling = float(
+        ceiling_mb
+        if ceiling_mb is not None
+        else os.environ.get(
+            "UNIGROK_LOCAL_COMBINED_RSS_CEILING_MB",
+            DEFAULT_LOCAL_COMBINED_RSS_CEILING_MB,
+        )
+    )
+    resolved_soft = float(
+        soft_reserve_mb
+        if soft_reserve_mb is not None
+        else os.environ.get(
+            "UNIGROK_LOCAL_SOFT_RESERVE_MB",
+            DEFAULT_LOCAL_SOFT_RESERVE_MB,
+        )
+    )
+
+    active_fetcher = fetcher if fetcher is not None else _query_docker_sock_anon_rss_mb
+    probe_err: Exception | None = None
+    live_mb: float | None = None
+    components: dict[str, float] = {}
+    try:
+        raw_res = active_fetcher()
+        if isinstance(raw_res, tuple) and len(raw_res) == 2:
+            live_mb = float(raw_res[0])
+            components = dict(raw_res[1] or {})
+        else:
+            live_mb = float(raw_res)
+            components = {"combined": round(live_mb, 2)}
+        if live_mb <= 0.0:
+            raise LocalRssProbeError("anon RSS probe returned non-positive reading (0.0 MB rejected)")
+    except Exception as exc:
+        probe_err = exc
+        live_mb = None
+
+    cached = False
+    if live_mb is not None and live_mb > 0.0:
+        _RSS_LKG_CACHE["ts"] = ts_now
+        _RSS_LKG_CACHE["rss_mb"] = live_mb
+        _RSS_LKG_CACHE["components"] = dict(components)
+        combined_mb = live_mb
+    else:
+        lkg_val = _RSS_LKG_CACHE.get("rss_mb")
+        lkg_ts = float(_RSS_LKG_CACHE.get("ts") or 0.0)
+        if (
+            lkg_val is not None
+            and float(lkg_val) > 0.0
+            and (ts_now - lkg_ts) <= float(cache_ttl_s)
+        ):
+            combined_mb = float(lkg_val)
+            components = dict(_RSS_LKG_CACHE.get("components") or {})
+            cached = True
+        else:
+            if fail_closed:
+                raise LocalRssProbeError(
+                    f"local combined anon RSS probe failed with no fresh LKG cache: {probe_err}"
+                ) from probe_err
+            return {
+                "ok": False,
+                "combined_rss_mb": None,
+                "ceiling_mb": resolved_ceiling,
+                "soft_reserve_mb": resolved_soft,
+                "within_soft_reserve": False,
+                "within_hard_ceiling": False,
+                "accounting": "anon_only",
+                "cached": False,
+                "components_mb": {},
+                "error": str(probe_err or "rss_probe_failed"),
+            }
+
+    within_soft = combined_mb < resolved_soft
+    within_hard = combined_mb <= resolved_ceiling
+    return {
+        "ok": within_hard,
+        "combined_rss_mb": round(combined_mb, 2),
+        "ceiling_mb": resolved_ceiling,
+        "soft_reserve_mb": resolved_soft,
+        "within_soft_reserve": within_soft,
+        "within_hard_ceiling": within_hard,
+        "accounting": "anon_only",
+        "cached": cached,
+        "components_mb": components,
+    }
+
+
+async def async_probe_local_combined_rss_mb(**kwargs: Any) -> dict[str, Any]:
+    """Non-blocking async wrapper running :func:`probe_local_combined_rss_mb` via ``asyncio.to_thread``."""
+    import asyncio
+
+    return await asyncio.to_thread(probe_local_combined_rss_mb, **kwargs)
+
+

@@ -65,7 +65,11 @@ from .context_pack import (
     context_pack_mode,
     format_session_with_pack,
 )
-from .grok_build import GrokBuildACPManager
+from .grok_build import (
+    GrokBuildACPManager,
+    is_readable_linked_file,
+    select_auth_path,
+)
 from .harness import (
     HIVE_PERSONAS,
     apply_deep_harness,
@@ -120,6 +124,11 @@ CLI_PATH = os.environ.get("UNIGROK_CLI_PATH", "grok").strip() or "grok"
 AUTH_PATH = Path(
     os.environ.get("UNIGROK_AUTH_PATH", str(Path.home() / ".grok" / "auth.json"))
 ).expanduser()
+
+
+def _select_auth_path(explicit: Path | None = None) -> Path:
+    """Resolve the active Grok CLI auth.json path dynamically per probe/turn."""
+    return select_auth_path(explicit if explicit is not None else AUTH_PATH)
 MAX_UPLOAD_BYTES = 20_000_000
 MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 FILE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
@@ -360,6 +369,16 @@ BUILD_TIMEOUT_SECONDS = _bounded_int("UNIGROK_BUILD_TIMEOUT", 120, 30, 600)
 # Local DMR chat must not inherit the Grok Build 120s deadline. GET /models can
 # succeed while POST /chat/completions is wedged ("Loading backend runner").
 LOCAL_CHAT_TIMEOUT_SECONDS = _bounded_int("UNIGROK_LOCAL_CHAT_TIMEOUT", 20, 5, 120)
+LOCAL_TURN_TIMEOUT_SECONDS = _bounded_int("UNIGROK_LOCAL_TURN_TIMEOUT", 45, 5, 120)
+API_TURN_TIMEOUT_SECONDS = _bounded_int("UNIGROK_API_TURN_TIMEOUT", 75, 10, 600)
+HEALTH_CACHE_TTL_SECONDS = 5.0
+_health_cache: dict[str, Any] = {
+    "ts": 0.0,
+    "key": None,
+    "body": None,
+    "code": 503,
+    "refresh_task": None,
+}
 CATALOG_TTL_SECONDS = _bounded_int("UNIGROK_CATALOG_TTL", 60, 5, 600)
 MAX_PROMPT_CHARS = _bounded_int("UNIGROK_MAX_PROMPT_CHARS", 100_000, 1_024, 500_000)
 MAX_WORKSPACE_CONTEXT_CHARS = _bounded_int(
@@ -2028,7 +2047,8 @@ def _safe_cli_path() -> str:
 @contextlib.contextmanager
 def _isolated_cli_runtime() -> Iterator[tuple[Path, dict[str, str]]]:
     """Run the subscription CLI without project config or API credentials."""
-    if not AUTH_PATH.is_file():
+    selected_auth = _select_auth_path()
+    if not is_readable_linked_file(selected_auth):
         raise RuntimeError("Grok CLI authentication is not initialized")
 
     with tempfile.TemporaryDirectory(prefix="unigrok-public-") as raw_root:
@@ -2076,7 +2096,7 @@ def _isolated_cli_runtime() -> Iterator[tuple[Path, dict[str, str]]]:
                 "PWD": str(directories["work"]),
                 "TMPDIR": str(directories["tmp"]),
                 "GROK_HOME": str(directories["grok-home"]),
-                "GROK_AUTH_PATH": str(AUTH_PATH),
+                "GROK_AUTH_PATH": str(selected_auth),
                 "XDG_CONFIG_HOME": str(directories["xdg-config"]),
                 "XDG_DATA_HOME": str(directories["xdg-data"]),
                 "XDG_CACHE_HOME": str(directories["xdg-cache"]),
@@ -2128,7 +2148,8 @@ async def _probe_cli() -> dict[str, Any]:
         binary = _safe_cli_path()
     except RuntimeError:
         return {"ready": False, "binary": False, "authenticated": False, "models": []}
-    if not AUTH_PATH.is_file():
+    selected_auth = _select_auth_path()
+    if not is_readable_linked_file(selected_auth):
         return {"ready": False, "binary": True, "authenticated": False, "models": []}
 
     with _isolated_cli_runtime() as (work, env):
@@ -2537,6 +2558,7 @@ def _live_self_description(catalogs: dict[str, Any]) -> dict[str, Any]:
         },
         "surfaces": surfaces,
         "workspace_attached": False,
+        "workspace_context": "explicit_bounded_redacted_courier_only",
         "tools": _runtime_public_tools(),
         "bootstrap": {
             "status": "OK" if can_chat else "BLOCKED",
@@ -6838,39 +6860,74 @@ async def _organ_via_agent(
         "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"
     ]
     | None = None,
+    workspace_context: str | None = None,
 ) -> dict[str, Any]:
     """Named organ doors share the agent engine. They never call TerminalGrok."""
-    return await agent(task=prompt, ctx=ctx, depth=depth, level=level)
+    kwargs: dict[str, Any] = {"task": prompt, "ctx": ctx, "depth": depth, "level": level}
+    if workspace_context is not None:
+        kwargs["workspace_context"] = workspace_context
+    return await agent(**kwargs)
 
 
 @mcp.tool()
-async def counsel(prompt: str, ctx: Context | None = None) -> dict[str, Any]:
+async def counsel(
+    prompt: str,
+    workspace_context: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
     """UniGrok Counsel: one deep agent pass. Tools stay on."""
-    return await _organ_via_agent(prompt, ctx=ctx, depth="deep")
+    return await _organ_via_agent(
+        prompt, ctx=ctx, depth="deep", workspace_context=workspace_context
+    )
 
 
 @mcp.tool()
-async def swarm(prompt: str, ctx: Context | None = None) -> dict[str, Any]:
+async def swarm(
+    prompt: str,
+    workspace_context: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
     """UniGrok Swarm: agent at auto depth. Tools stay on."""
-    return await _organ_via_agent(prompt, ctx=ctx, depth="auto")
+    return await _organ_via_agent(
+        prompt, ctx=ctx, depth="auto", workspace_context=workspace_context
+    )
 
 
 @mcp.tool()
-async def hive(prompt: str, ctx: Context | None = None) -> dict[str, Any]:
+async def hive(
+    prompt: str,
+    workspace_context: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
     """UniGrok Hive: draft, persona votes, merge. Tools stay on."""
-    return await _organ_via_agent(prompt, ctx=ctx, depth="hive")
+    return await _organ_via_agent(
+        prompt, ctx=ctx, depth="hive", workspace_context=workspace_context
+    )
 
 
 @mcp.tool()
-async def cascade(prompt: str, ctx: Context | None = None) -> dict[str, Any]:
+async def cascade(
+    prompt: str,
+    workspace_context: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
     """UniGrok Cascade: ultra ladder in one agent run. Tools stay on."""
-    return await _organ_via_agent(prompt, ctx=ctx, level="ultra")
+    return await _organ_via_agent(
+        prompt, ctx=ctx, level="ultra", workspace_context=workspace_context
+    )
 
 
 @mcp.tool()
-async def ask(prompt: str, ctx: Context | None = None) -> dict[str, Any]:
+async def ask(
+    prompt: str,
+    workspace_context: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
     """Same as agent(task=prompt). Compatibility door."""
-    return await agent(task=prompt, ctx=ctx)
+    kwargs: dict[str, Any] = {"task": prompt, "ctx": ctx}
+    if workspace_context is not None:
+        kwargs["workspace_context"] = workspace_context
+    return await agent(**kwargs)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -7642,18 +7699,42 @@ async def healthz(_: Request) -> JSONResponse:
     )
 
 
-@mcp.custom_route("/readyz", methods=["GET"], include_in_schema=False)
-async def readyz(_: Request) -> JSONResponse:
+async def _compute_readyz_snapshot() -> tuple[dict[str, Any], int]:
     catalogs, state_ready = await asyncio.gather(_catalogs(), STATE.health())
     description = _live_self_description(catalogs)
     ready = bool(state_ready and description["bootstrap"]["can_chat"])
-    body, code = system_tools.readyz_body(
+    return system_tools.readyz_body(
         ready=ready,
         catalogs=catalogs,
         bootstrap=description["bootstrap"],
         state_ready=state_ready,
         cloudrun=is_cloudrun_runtime(),
     )
+
+
+@mcp.custom_route("/readyz", methods=["GET"], include_in_schema=False)
+async def readyz(_: Request) -> JSONResponse:
+    now = time.monotonic()
+    cache_key = (
+        id(_catalogs),
+        id(STATE),
+        bool(is_cloudrun_runtime()),
+        xai_api.credential_cache_key(),
+    )
+    if (
+        _health_cache.get("key") == cache_key
+        and isinstance(_health_cache.get("body"), dict)
+        and (now - float(_health_cache.get("ts") or 0.0)) < HEALTH_CACHE_TTL_SECONDS
+    ):
+        return JSONResponse(
+            dict(_health_cache["body"]),
+            status_code=int(_health_cache.get("code") or 200),
+        )
+    body, code = await _compute_readyz_snapshot()
+    _health_cache["ts"] = time.monotonic()
+    _health_cache["key"] = cache_key
+    _health_cache["body"] = dict(body)
+    _health_cache["code"] = int(code)
     return JSONResponse(body, status_code=code)
 
 
