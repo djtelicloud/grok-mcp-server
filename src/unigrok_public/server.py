@@ -780,6 +780,54 @@ def _breaker_failure(admission: _BreakerAdmission) -> None:
         state["generation"] = admission.generation + 1
 
 
+def _breaker_is_open(plane: str, model: str | None) -> bool:
+    state = _CIRCUIT_BREAKERS.get(_breaker_key(plane, model))
+    if not state:
+        return False
+    return bool(state.get("half_open")) or (
+        float(state.get("open_until") or 0.0) > time.monotonic()
+    )
+
+
+def _breaker_trip_immediate(
+    plane: str,
+    model: str | None,
+    *,
+    cooldown_seconds: float | None = None,
+) -> None:
+    """Open breaker immediately on structural failures (e.g. CLI HTTP 426)."""
+    state = _breaker_state(_breaker_key(plane, model))
+    state["failures"] = max(
+        int(state.get("failures") or 0) + 1, BREAKER_FAILURE_THRESHOLD
+    )
+    state["trips"] = int(state.get("trips") or 0) + 1
+    cooldown = float(
+        cooldown_seconds
+        if cooldown_seconds is not None
+        else max(float(BREAKER_COOLDOWN_SECONDS), 300.0)
+    )
+    state["open_until"] = time.monotonic() + cooldown
+    state["half_open"] = False
+    state["generation"] = int(state.get("generation") or 0) + 1
+
+
+def _cli_upgrade_required_in_workers(exc: Exception) -> bool:
+    """Detect HTTP 426 / outdated Grok CLI binary in exception text or ACP worker stderr."""
+    markers = ("426", "upgrade required", "is outdated", "please update to version")
+    original = _original_exception(exc)
+    for candidate in (exc, original):
+        msg = str(candidate or "").lower()
+        if any(marker in msg for marker in markers):
+            return True
+    with contextlib.suppress(Exception):
+        workers = getattr(BUILD_ACP, "_workers", None) or {}
+        for worker in tuple(workers.values()):
+            tail = str(getattr(worker, "_stderr_tail", "") or "").lower()
+            if any(marker in tail for marker in markers):
+                return True
+    return False
+
+
 def _breaker_snapshot() -> dict[str, Any]:
     now = time.monotonic()
     api_credential = hashlib.sha256(
@@ -2932,14 +2980,32 @@ async def _resolve_plane(
         # Model-pinned: remote catalogs only (local models are never caller-selectable).
         in_cli = model in catalogs["cli"].get("models", [])
         in_api = model in _api_ids(catalogs)
+        if in_cli and catalogs["cli"].get("ready") and not _breaker_is_open("cli", model):
+            return "cli", catalogs
+        if (
+            in_api
+            and catalogs["api"].get("ready")
+            and METERED_API_ENABLED
+            and not _breaker_is_open("api", model)
+        ):
+            return "api", catalogs
         if in_cli and catalogs["cli"].get("ready"):
             return "cli", catalogs
         if in_api and catalogs["api"].get("ready"):
             return "api", catalogs
         raise ValueError(f"model '{model}' is not present in either live model catalog")
-    if catalogs["cli"].get("ready"):
+    cli_ready = bool(catalogs["cli"].get("ready"))
+    api_ready = bool(catalogs["api"].get("ready"))
+    cli_lead = _lead_model(catalogs, "cli") if cli_ready else None
+    api_lead = _lead_model(catalogs, "api") if api_ready else None
+    if cli_ready and not _breaker_is_open("cli", cli_lead):
         return "cli", catalogs
-    if catalogs["api"].get("ready"):
+    if api_ready and METERED_API_ENABLED and not _breaker_is_open("api", api_lead):
+        _require_metered_api_enabled()
+        return "api", catalogs
+    if cli_ready:
+        return "cli", catalogs
+    if api_ready:
         _require_metered_api_enabled()
         return "api", catalogs
     if (catalogs.get("local") or {}).get("ready"):
@@ -3313,6 +3379,8 @@ def _classify_fallback_reason(
     """Return a stable, non-sensitive benchmark category for a cross-plane recovery."""
     original = _original_exception(exc)
     message = str(exc).lower()
+    if source == "cli" and _cli_upgrade_required_in_workers(exc):
+        return "cli_upgrade_required"
     if is_caller_budget_error(original) or is_caller_budget_error(exc):
         return source + "_budget_exceeded"
     if "capability unavailable" in message:
@@ -3382,19 +3450,30 @@ async def _alternate_plane(
     *,
     requires_api: bool,
 ) -> Literal["cli", "api", "local"] | None:
+    """Ordered failover: cli -> healthy api -> local (and api -> healthy cli -> local).
+
+    Never skips a healthy remote alternate plane straight onto local when the
+    primary plane fails or its circuit breaker is open.
+    """
     catalogs = await _catalogs(refresh=True)
+    alternate: Literal["cli", "api"] = "api" if current == "cli" else "cli"
+    if not (alternate == "cli" and requires_api):
+        lead_model = model or _lead_model(catalogs, alternate)
+        if alternate == "api":
+            alt_ok = bool(
+                METERED_API_ENABLED and not _breaker_is_open("api", lead_model)
+            )
+        else:
+            alt_ok = not _breaker_is_open("cli", lead_model)
+        if alt_ok:
+            with contextlib.suppress(RuntimeError, ValueError):
+                _assert_plane_ready(alternate, model, catalogs)
+                return alternate
     local_cat = catalogs.get("local") or {}
-    if local_cat.get("ready") and current != "local":
+    if not requires_api and local_cat.get("ready") and current != "local":
         if await _local_slot_acquire():
             return "local"
-    alternate: Literal["cli", "api"] = "api" if current == "cli" else "cli"
-    if alternate == "cli" and requires_api:
-        return None
-    try:
-        _assert_plane_ready(alternate, model, catalogs)
-    except (RuntimeError, ValueError):
-        return None
-    return alternate
+    return None
 
 
 async def _run_unified(
@@ -3518,8 +3597,11 @@ async def _run_unified(
         except asyncio.CancelledError:
             _breaker_abandon_probe(admission)
             raise
-        except Exception:
-            _breaker_failure(admission)
+        except Exception as call_exc:
+            if _cli_upgrade_required_in_workers(call_exc):
+                _breaker_trip_immediate("cli", target_model, cooldown_seconds=300.0)
+            else:
+                _breaker_failure(admission)
             raise
         _breaker_success(admission)
         if capability_unavailable:
