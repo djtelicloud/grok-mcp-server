@@ -136,7 +136,7 @@ def scan_payload_bytes(
     for token in FORBIDDEN_PRIVATE_TOKENS:
         if token.isdigit():
             # Numeric port tokens: match on non-alphanumeric/non-hex boundaries so random SHA hex digits don't false-trigger,
-            # while ":4766", "4766", "port=4766", etc. always trigger.
+            # while ":9999", "9999", "port=9999", etc. always trigger.
             pattern = rf"(?:^|[^0-9a-fA-F]){re.escape(token)}(?:$|[^0-9a-fA-F])"
             if re.search(pattern, combined_text):
                 hits.append(f"forbidden_port_token:{logical_path}:{token}")
@@ -218,7 +218,7 @@ def scan_docker_image_tar(image_tar_stream: pathlib.Path | str | io.BufferedRead
                         layers_scanned += 1
                         for lmember in layer_tf.getmembers():
                             lpath = lmember.name
-                            # Check path itself for forbidden tokens (/host_mnt, private names)
+                            # Check path itself for forbidden tokens (/example_mount, private names)
                             for token in FORBIDDEN_PRIVATE_TOKENS:
                                 if not token.isdigit() and token.lower() in lpath.lower():
                                     hits.append(f"layer_path_token:{name}:{lpath}:{token}")
