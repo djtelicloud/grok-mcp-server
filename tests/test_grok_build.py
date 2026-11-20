@@ -90,8 +90,26 @@ def test_build_runtime_environment_excludes_api_credentials(
     assert "XAI_API_KEY" not in env
     assert "OPENAI_API_KEY" not in env
     assert env["GROK_AUTH_PATH"] == str(worker.auth_path)
+    auth_link = Path(env["GROK_HOME"]) / "auth.json"
+    assert auth_link.is_symlink()
+    assert auth_link.resolve() == worker.auth_path.resolve()
     assert worker._runtime is not None
     worker._runtime.cleanup()
+
+
+def test_isolated_cli_runtime_symlinks_grok_home_auth_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from unigrok_public import server
+
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"access_token":"dummy"}', encoding="utf-8")
+    monkeypatch.setattr(server, "_select_auth_path", lambda: auth)
+    with server._isolated_cli_runtime() as (_, env):
+        assert env["GROK_AUTH_PATH"] == str(auth)
+        auth_link = Path(env["GROK_HOME"]) / "auth.json"
+        assert auth_link.is_symlink()
+        assert auth_link.resolve() == auth.resolve()
 
 
 @pytest.mark.asyncio

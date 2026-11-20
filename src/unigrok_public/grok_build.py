@@ -288,6 +288,10 @@ class GrokBuildWorker:
         (directories["grok-home"] / "config.toml").write_text(
             "[cli]\nauto_update = false\n", encoding="utf-8"
         )
+        # Grok CLI >=1.0 reads auth.json from GROK_HOME/auth.json rather than GROK_AUTH_PATH.
+        auth_link = directories["grok-home"] / "auth.json"
+        if not auth_link.exists() and not auth_link.is_symlink():
+            os.symlink(str(active_auth), str(auth_link))
         allowed = {
             "PATH",
             "LANG",
