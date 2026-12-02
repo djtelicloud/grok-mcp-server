@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from unigrok_public import caller_budget, gemmagrok_peer, local_plane_loader, server, xai_api
+from unigrok_public import gemmagrok_peer, local_plane_loader, server, xai_api
 from unigrok_public.caller_budget import CallerBudgetExceeded
 from unigrok_public.state import PublicStateStore
 
@@ -138,7 +138,7 @@ async def test_auto_cross_plane_budget_exhausted_serves_local_degraded(
 async def test_explicit_api_budget_exceeded_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """2. Explicit plane='api' raises/blocks on CallerBudgetExceeded; local loader is never called."""
+    """2. Explicit plane='api' blocks on CallerBudgetExceeded; local loader is never called."""
     catalogs = _ready_api_and_local_catalogs()
 
     async def fake_catalogs(*, refresh: bool = False) -> dict[str, Any]:
@@ -394,14 +394,22 @@ async def test_certified_judge_delegation_and_free_local_effort_adapter(
             """
             INSERT INTO promote_gates
               (cert_id, role, metric_id, status, family, manifest_key, certified_at, payload_json)
-            VALUES ('cert-offline-judge-gemma', 'judge', 'judge:gemma:offline-min', 'certified', 'gemma', 'promote_gates', ?, '{}')
+            VALUES (
+              'cert-offline-judge-gemma', 'judge', 'judge:gemma:offline-min',
+              'certified', 'gemma', 'promote_gates', ?, '{}'
+            )
             ON CONFLICT(cert_id) DO UPDATE SET status='certified'
             """,
             (now,),
         )
         report = local_plane_loader.rewrite_at_load(
             conn,
-            [local_plane_loader.DiscoveredModel(model_id="ai/gemma3-qat:4B", raw_name="ai/gemma3-qat:4B")],
+            [
+                local_plane_loader.DiscoveredModel(
+                    model_id="ai/gemma3-qat:4B",
+                    raw_name="ai/gemma3-qat:4B",
+                )
+            ],
         )
         assert report.ready_candidate is True
         delegation = local_plane_loader.resolve_peer_role_delegation(conn, "judge")
@@ -438,7 +446,7 @@ async def test_certified_judge_delegation_and_free_local_effort_adapter(
             budget_reason="caller budget exhausted",
         )
 
-    # Verify touch_mission_envelope supports both legacy (1-kwarg) and lease-enforced (3-kwarg) calls
+    # Verify touch_mission_envelope supports legacy (1-kwarg) and lease-enforced (3-kwarg) calls
     await store.create_mission(
         "m-env-1",
         job_id="j-env-1",
@@ -446,7 +454,7 @@ async def test_certified_judge_delegation_and_free_local_effort_adapter(
         acceptance_text="Return OK",
         continue_token="a" * 32,
         package={"task": "Return OK"},
-        lease_token="lease-tok-1",
+        lease_token="lease-tok-1",  # noqa: S106
         lease_generation=1,
         lease_expires_at="2099-01-01T00:00:00+00:00",
     )
@@ -455,7 +463,7 @@ async def test_certified_judge_delegation_and_free_local_effort_adapter(
         await store.touch_mission_envelope(
             "m-env-1",
             envelope_version=3,
-            lease_token="wrong-token",
+            lease_token="wrong-token",  # noqa: S106
             lease_generation=1,
         )
         is False
@@ -464,7 +472,7 @@ async def test_certified_judge_delegation_and_free_local_effort_adapter(
         await store.touch_mission_envelope(
             "m-env-1",
             envelope_version=4,
-            lease_token="lease-tok-1",
+            lease_token="lease-tok-1",  # noqa: S106
             lease_generation=1,
         )
         is True
@@ -553,7 +561,7 @@ async def test_stage1_p1_dynamic_auth_path_and_anon_rss_guard(
 async def test_stage1_p1_readyz_swr_health_cache_under_50ms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """8. /readyz uses bounded 5s SWR _health_cache (p99 < 50ms) and preserves top-level workspace_context."""
+    """8. /readyz uses bounded 5s SWR _health_cache (p99 < 50ms) with workspace_context."""
     calls = 0
 
     async def fake_catalogs(*, refresh: bool = False) -> dict[str, Any]:
@@ -585,7 +593,7 @@ async def test_stage1_p1_readyz_swr_health_cache_under_50ms(
 async def test_stage1_p1_organ_doors_preserve_workspace_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """9. Named organ doors preserve optional workspace_context and top-level self-description workspace_context."""
+    """9. Named organ doors preserve optional workspace_context on self-description."""
     captured: list[dict[str, Any]] = []
 
     async def fake_agent(**kwargs: Any) -> dict[str, Any]:

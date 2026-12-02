@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
+import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,6 +25,22 @@ DEFAULT_API_MODEL = os.environ.get("UNIGROK_API_MODEL", "").strip() or None
 API_TIMEOUT_SECONDS = max(
     30,
     min(int(os.environ.get("UNIGROK_API_TIMEOUT", "120") or 120), 600),
+)
+API_CHAT_TIMEOUT_SECONDS = max(
+    10,
+    min(
+        int(
+            os.environ.get("UNIGROK_API_CHAT_TIMEOUT")
+            or os.environ.get("UNIGROK_API_TURN_TIMEOUT")
+            or os.environ.get("UNIGROK_API_TIMEOUT", "75")
+            or 75
+        ),
+        600,
+    ),
+)
+PROBE_MODELS_TTL_SECONDS = max(
+    5.0,
+    min(float(os.environ.get("UNIGROK_CATALOG_TTL", "60") or 60), 600.0),
 )
 # Split concurrency pools so slow files.list (up to ~120s) cannot HOL-block
 # metered generation (B1). Defaults stay thrifty (4 / 2); env may raise up to
@@ -130,6 +148,66 @@ def _close_client(client: Any) -> None:
         close()
 
 
+_DEFAULT_CLIENT_FN = _client
+_CLIENT_POOL_LOCK = threading.Lock()
+_CLIENT_POOL: dict[tuple[str, int], Any] = {}
+_CLIENT_POOL_MAX = 16
+
+
+def reset_client_pool() -> None:
+    """Close and clear all pooled xAI SDK clients."""
+    with _CLIENT_POOL_LOCK:
+        clients = list(_CLIENT_POOL.values())
+        _CLIENT_POOL.clear()
+    for client in clients:
+        with contextlib.suppress(Exception):
+            _close_client(client)
+
+
+async def aclose_client_pool() -> None:
+    """Async wrapper for closing pooled xAI SDK clients during lifespan shutdown."""
+    await asyncio.to_thread(reset_client_pool)
+
+
+@contextlib.contextmanager
+def _leased_client(*, timeout_seconds: float | None = None) -> Iterator[Any]:
+    """Yield a pooled xAI SDK Client when unpatched, or an isolated mock when patched."""
+    if _client is not _DEFAULT_CLIENT_FN:
+        client = _client(timeout_seconds=timeout_seconds)
+        try:
+            yield client
+        finally:
+            _close_client(client)
+        return
+
+    cred_key = credential_cache_key()
+    timeout_val = max(
+        1.0,
+        float(timeout_seconds if timeout_seconds is not None else API_TIMEOUT_SECONDS),
+    )
+    pool_key = (cred_key, int(round(timeout_val)))
+    stale_clients: list[Any] = []
+    with _CLIENT_POOL_LOCK:
+        for existing_key in tuple(_CLIENT_POOL.keys()):
+            if existing_key[0] != cred_key:
+                stale = _CLIENT_POOL.pop(existing_key, None)
+                if stale is not None:
+                    stale_clients.append(stale)
+        client = _CLIENT_POOL.get(pool_key)
+        if client is None:
+            while len(_CLIENT_POOL) >= _CLIENT_POOL_MAX:
+                oldest_key = next(iter(_CLIENT_POOL))
+                evicted = _CLIENT_POOL.pop(oldest_key, None)
+                if evicted is not None:
+                    stale_clients.append(evicted)
+            client = _client(timeout_seconds=float(pool_key[1]))
+            _CLIENT_POOL[pool_key] = client
+    for stale in stale_clients:
+        with contextlib.suppress(Exception):
+            _close_client(stale)
+    yield client
+
+
 async def _blocking(call: Callable[[], Any], deadline_seconds: float | None = None) -> Any:
     """Metered generation / mutations — uses the generation concurrency pool."""
     deadline = float(deadline_seconds or API_TIMEOUT_SECONDS)
@@ -230,6 +308,16 @@ def _model_name(model: Any) -> str:
     return str(getattr(model, "name", None) or getattr(model, "id", None) or model).strip()
 
 
+def _optional_cost_usd(obj: Any) -> float | None:
+    raw = getattr(obj, "cost_usd", None)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _usage(response: Any) -> dict[str, int]:
     usage = getattr(response, "usage", None)
     if usage is None:
@@ -237,7 +325,19 @@ def _usage(response: Any) -> dict[str, int]:
     prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
     completion = int(getattr(usage, "completion_tokens", 0) or 0)
     total = int(getattr(usage, "total_tokens", 0) or prompt + completion)
-    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+    out: dict[str, int] = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }
+    for attr in ("reasoning_tokens", "cached_prompt_text_tokens"):
+        val = getattr(usage, attr, None)
+        if val is not None:
+            try:
+                out[attr] = int(val)
+            except (TypeError, ValueError):
+                pass
+    return out
 
 
 def _chat_result(response: Any, *, model: str, route: str, started: float) -> dict[str, Any]:
@@ -248,6 +348,7 @@ def _chat_result(response: Any, *, model: str, route: str, started: float) -> di
         content = getattr(message, "content", None)
         if content:
             outputs.append(str(content))
+    cost_usd = _optional_cost_usd(response)
     return {
         "text": str(getattr(response, "content", "") or ""),
         "model": str(getattr(response, "model", None) or model),
@@ -257,7 +358,8 @@ def _chat_result(response: Any, *, model: str, route: str, started: float) -> di
         "billing_class": "metered_api",
         "credential_source": active_credential_source(),
         "workspace_attached": False,
-        "cost_usd": float(getattr(response, "cost_usd", 0.0) or 0.0),
+        "cost_usd": cost_usd,
+        "cost_unknown": cost_usd is None,
         "usage": _usage(response),
         "citations": citations,
         "tool_outputs": outputs,
@@ -266,7 +368,17 @@ def _chat_result(response: Any, *, model: str, route: str, started: float) -> di
     }
 
 
-async def probe_models() -> dict[str, Any]:
+_PROBE_MODELS_CACHE: dict[tuple[str, int, str], tuple[float, dict[str, Any]]] = {}
+_PROBE_MODELS_INFLIGHT: dict[tuple[str, int, str], asyncio.Task[dict[str, Any]]] = {}
+
+
+def reset_probe_models_cache() -> None:
+    """Clear cached xAI model discovery catalogs."""
+    _PROBE_MODELS_CACHE.clear()
+    _PROBE_MODELS_INFLIGHT.clear()
+
+
+async def probe_models(*, refresh: bool = False) -> dict[str, Any]:
     if not api_key_configured():
         return {
             "ready": False,
@@ -275,6 +387,22 @@ async def probe_models() -> dict[str, Any]:
             "models": [],
             "default_model": DEFAULT_API_MODEL,
         }
+
+    cache_key = (credential_cache_key(), id(_client), DEFAULT_API_MODEL or "")
+    now = time.monotonic()
+    if not refresh:
+        cached = _PROBE_MODELS_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < PROBE_MODELS_TTL_SECONDS:
+            return dict(cached[1])
+
+    loop = asyncio.get_running_loop()
+    inflight = _PROBE_MODELS_INFLIGHT.get(cache_key)
+    if (
+        inflight is not None
+        and not inflight.done()
+        and inflight.get_loop() is loop
+    ):
+        return dict(await asyncio.shield(inflight))
 
     def _entries(items: Any) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
@@ -292,40 +420,60 @@ async def probe_models() -> dict[str, Any]:
     deadline = 15.0
 
     def _call() -> dict[str, list[dict[str, Any]]]:
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             return {
                 "language_models": _entries(client.models.list_language_models()),
                 "image_models": _entries(client.models.list_image_generation_models()),
             }
-        finally:
-            _close_client(client)
 
-    try:
-        catalogs = await _blocking_read(_call, deadline_seconds=deadline)
-    except Exception as exc:
-        logger.warning("xAI model discovery failed (%s)", type(exc).__name__)
-        return {
-            "ready": False,
+    async def _run_probe() -> dict[str, Any]:
+        try:
+            catalogs = await _blocking_read(_call, deadline_seconds=deadline)
+        except Exception as exc:
+            logger.warning("xAI model discovery failed (%s)", type(exc).__name__)
+            return {
+                "ready": False,
+                "configured": True,
+                "authenticated": False,
+                "models": [],
+                "default_model": DEFAULT_API_MODEL,
+                "reason": "model discovery failed",
+            }
+        models = catalogs["language_models"]
+        image_models = catalogs["image_models"]
+        ids = [entry["id"] for entry in models]
+        default = _select_default_api_model(ids, DEFAULT_API_MODEL)
+        payload = {
+            "ready": bool(ids),
             "configured": True,
-            "authenticated": False,
-            "models": [],
-            "default_model": DEFAULT_API_MODEL,
-            "reason": "model discovery failed",
+            "authenticated": bool(ids),
+            "models": models,
+            "language_models": models,
+            "image_models": image_models,
+            "default_model": default,
         }
-    models = catalogs["language_models"]
-    image_models = catalogs["image_models"]
-    ids = [entry["id"] for entry in models]
-    default = _select_default_api_model(ids, DEFAULT_API_MODEL)
-    return {
-        "ready": bool(ids),
-        "configured": True,
-        "authenticated": bool(ids),
-        "models": models,
-        "language_models": models,
-        "image_models": image_models,
-        "default_model": default,
-    }
+        if payload["ready"]:
+            _PROBE_MODELS_CACHE[cache_key] = (time.monotonic(), dict(payload))
+            if len(_PROBE_MODELS_CACHE) > 32:
+                oldest = min(_PROBE_MODELS_CACHE, key=lambda k: _PROBE_MODELS_CACHE[k][0])
+                _PROBE_MODELS_CACHE.pop(oldest, None)
+        return payload
+
+    task = asyncio.create_task(_run_probe())
+    _PROBE_MODELS_INFLIGHT[cache_key] = task
+    try:
+        return dict(await asyncio.shield(task))
+    finally:
+        if task.done() and _PROBE_MODELS_INFLIGHT.get(cache_key) is task:
+            _PROBE_MODELS_INFLIGHT.pop(cache_key, None)
+        elif not task.done():
+            task.add_done_callback(
+                lambda done: (
+                    _PROBE_MODELS_INFLIGHT.pop(cache_key, None)
+                    if _PROBE_MODELS_INFLIGHT.get(cache_key) is done
+                    else None
+                )
+            )
 
 
 def _select_default_api_model(
@@ -418,7 +566,8 @@ async def chat(
 ) -> dict[str, Any]:
     selected = await resolve_model(model)
     started = time.monotonic()
-    deadline = float(API_TIMEOUT_SECONDS)
+    is_agentic_tools = any((allow_web, allow_x_search, allow_code))
+    deadline = float(API_TIMEOUT_SECONDS if is_agentic_tools else API_CHAT_TIMEOUT_SECONDS)
 
     def _call() -> Any:
         from xai_sdk.chat import system, user
@@ -442,8 +591,7 @@ async def chat(
             params["max_tokens"] = max_tokens
         if response_format is not None:
             params["response_format"] = response_format
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             try:
                 conversation = client.chat.create(**params)
                 conversation.append(system(system_prompt))
@@ -457,8 +605,6 @@ async def chat(
                     conversation.append(user(prompt))
                     return conversation.sample()
                 raise
-        finally:
-            _close_client(client)
 
     response = await _blocking(_call, deadline_seconds=deadline)
     route = "agent" if any((allow_web, allow_x_search, allow_code)) else "chat"
@@ -480,15 +626,12 @@ async def vision(
     def _call() -> Any:
         from xai_sdk.chat import image, system, user
 
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             conversation = client.chat.create(model=selected)
             conversation.append(system(system_prompt))
             content = [image(image_url=url, detail=detail) for url in image_urls]
             conversation.append(user(*content, prompt))
             return conversation.sample()
-        finally:
-            _close_client(client)
 
     return _chat_result(
         await _blocking(_call, deadline_seconds=deadline),
@@ -513,14 +656,11 @@ async def chat_files(
         from xai_sdk.chat import file as xai_file
         from xai_sdk.chat import system, user
 
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             conversation = client.chat.create(model=selected)
             conversation.append(system(system_prompt))
             conversation.append(user(prompt, *(xai_file(file_id) for file_id in file_ids)))
             return conversation.sample()
-        finally:
-            _close_client(client)
 
     return _chat_result(
         await _blocking(_call, deadline_seconds=deadline),
@@ -563,14 +703,11 @@ async def search(
             )
         else:
             raise ValueError("unsupported search kind")
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             conversation = client.chat.create(model=selected, tools=[tool])
             conversation.append(system(system_prompt))
             conversation.append(user(prompt))
             return conversation.sample()
-        finally:
-            _close_client(client)
 
     return _chat_result(
         await _blocking(_call, deadline_seconds=deadline),
@@ -595,8 +732,7 @@ async def code_execution(
         from xai_sdk.chat import system, user
         from xai_sdk.tools import code_execution as code_tool
 
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             conversation = client.chat.create(
                 model=selected,
                 tools=[code_tool()],
@@ -606,8 +742,6 @@ async def code_execution(
             conversation.append(system(system_prompt))
             conversation.append(user(prompt))
             return conversation.sample()
-        finally:
-            _close_client(client)
 
     return _chat_result(
         await _blocking(_call, deadline_seconds=deadline),
@@ -618,11 +752,13 @@ async def code_execution(
 
 
 def _media_result(item: Any) -> dict[str, Any]:
+    cost_usd = _optional_cost_usd(item)
     return {
         "url": getattr(item, "url", None),
         "revised_prompt": getattr(item, "prompt", None),
         "duration_seconds": getattr(item, "duration", None),
-        "cost_usd": float(getattr(item, "cost_usd", 0.0) or 0.0),
+        "cost_usd": cost_usd,
+        "cost_unknown": cost_usd is None,
     }
 
 
@@ -651,22 +787,24 @@ async def generate_image(
             params["aspect_ratio"] = aspect_ratio
         if resolution:
             params["resolution"] = resolution
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             return client.image.sample_batch(**params)
-        finally:
-            _close_client(client)
 
     images = [
         _media_result(item)
         for item in await _blocking(_call, deadline_seconds=deadline)
     ]
+    costs = [item["cost_usd"] for item in images]
+    total_cost: float | None = (
+        None if (not costs or any(c is None for c in costs)) else sum(float(c) for c in costs)
+    )
     return {
         "images": images,
         "model": model,
         "plane": API_PLANE,
         "billing_class": "metered_api",
-        "cost_usd": sum(item["cost_usd"] for item in images),
+        "cost_usd": total_cost,
+        "cost_unknown": total_cost is None,
         "elapsed_ms": round((time.monotonic() - started) * 1000),
     }
 
@@ -698,11 +836,8 @@ async def generate_video(
                 params[key] = value
         if reference_image_urls:
             params["reference_image_urls"] = list(reference_image_urls)
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             return client.video.generate(**params)
-        finally:
-            _close_client(client)
 
     result = _media_result(await _blocking(_call, deadline_seconds=deadline))
     return {
@@ -711,6 +846,7 @@ async def generate_video(
         "plane": API_PLANE,
         "billing_class": "metered_api",
         "cost_usd": result["cost_usd"],
+        "cost_unknown": result["cost_unknown"],
         "elapsed_ms": round((time.monotonic() - started) * 1000),
     }
 
@@ -733,11 +869,8 @@ async def extend_video(
         }
         if duration is not None:
             params["duration"] = duration
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             return client.video.extend(**params)
-        finally:
-            _close_client(client)
 
     result = _media_result(await _blocking(_call, deadline_seconds=deadline))
     return {
@@ -746,6 +879,7 @@ async def extend_video(
         "plane": API_PLANE,
         "billing_class": "metered_api",
         "cost_usd": result["cost_usd"],
+        "cost_unknown": result["cost_unknown"],
         "elapsed_ms": round((time.monotonic() - started) * 1000),
     }
 
@@ -806,15 +940,12 @@ async def upload_file(
     deadline = float(FILE_IO_TIMEOUT_SECONDS)
 
     def _call() -> Any:
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             return client.files.upload(
                 content,
                 filename=filename,
                 expires_after=expires_after_seconds,
             )
-        finally:
-            _close_client(client)
 
     result = _file_metadata(await _blocking(_call, deadline_seconds=deadline))
     result.update({"plane": API_PLANE, "billing_class": "metered_api"})
@@ -825,11 +956,8 @@ async def list_files(limit: int) -> dict[str, Any]:
     deadline = float(FILE_LIST_TIMEOUT_SECONDS)
 
     def _call() -> Any:
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             return client.files.list(limit=limit)
-        finally:
-            _close_client(client)
 
     # Slow cold-start list (~40s); durable MCP jobs poll so IDE deadlines stay short.
     response = await _blocking_read(_call, deadline_seconds=deadline)
@@ -841,11 +969,8 @@ async def get_file(file_id: str) -> dict[str, Any]:
     deadline = float(FILE_IO_TIMEOUT_SECONDS)
 
     def _call() -> Any:
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             return client.files.get(file_id)
-        finally:
-            _close_client(client)
 
     result = _file_metadata(await _blocking_read(_call, deadline_seconds=deadline))
     result["plane"] = API_PLANE
@@ -900,15 +1025,12 @@ async def get_file_content(file_id: str, *, max_bytes: int) -> dict[str, Any]:
         }
 
     def _call() -> bytes:
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             # Prefer stream read when available; many SDK builds still buffer fully.
             shown, _ = _read_file_bytes_bounded(
                 client.files.content(file_id), limit=limit
             )
             return shown
-        finally:
-            _close_client(client)
 
     shown = await _blocking_read(_call, deadline_seconds=deadline)
     total_bytes = size_bytes
@@ -935,11 +1057,8 @@ async def delete_file(file_id: str) -> dict[str, Any]:
     deadline = float(FILE_IO_TIMEOUT_SECONDS)
 
     def _call() -> None:
-        client = _client(timeout_seconds=_rpc_timeout(deadline))
-        try:
+        with _leased_client(timeout_seconds=_rpc_timeout(deadline)) as client:
             client.files.delete(file_id)
-        finally:
-            _close_client(client)
 
     await _blocking(_call, deadline_seconds=deadline)
     return {"deleted": True, "file_id": file_id, "plane": API_PLANE}

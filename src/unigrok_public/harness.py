@@ -297,7 +297,7 @@ def build_merge_prompt(task: str, draft: str, votes: list[dict[str, Any]]) -> st
         + "\n\n## Rules\n"
         "0. Vote loc values cite the numbered draft lines (L<start>-L<end>); use them "
         "to target fixes precisely. Strip the L-numbers from your final output.\n"
-        "1. If any vote has v=fail and c>=1, address r via f or a better equivalent.\n"
+        "1. If any vote has v=fail (at any acc or c), address r via f or a better equivalent.\n"
         "2. Merge duplicate risks once; prefer the most specific loc.\n"
         "3. On conflict, prefer mathematical/contract correctness over "
         "micro-optimizations.\n"

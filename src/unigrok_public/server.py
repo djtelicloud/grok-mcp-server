@@ -47,8 +47,6 @@ from .autonomy import (
 from .cabinet.retrieve import WalkHit, WalkResult, format_cabinet_block
 from .cabinet.uri import CabinetUri, CabinetUriError, fact_uri, parse_uri
 from .caller_budget import (
-    CallerBudgetError,
-    CallerBudgetExceeded,
     enforce_caller_budget,
     inspect_caller_budget_pressure,
     is_caller_budget_error,
@@ -372,6 +370,8 @@ LOCAL_CHAT_TIMEOUT_SECONDS = _bounded_int("UNIGROK_LOCAL_CHAT_TIMEOUT", 20, 5, 1
 LOCAL_TURN_TIMEOUT_SECONDS = _bounded_int("UNIGROK_LOCAL_TURN_TIMEOUT", 45, 5, 120)
 API_TURN_TIMEOUT_SECONDS = _bounded_int("UNIGROK_API_TURN_TIMEOUT", 75, 10, 600)
 HEALTH_CACHE_TTL_SECONDS = 5.0
+HEALTH_SWR_SECONDS = 30.0
+_HEALTH_REFRESH_LOCK = asyncio.Lock()
 _health_cache: dict[str, Any] = {
     "ts": 0.0,
     "key": None,
@@ -548,6 +548,7 @@ def _layer_service_label() -> str:
 # Every operator-defined layer uses the same identity on prompts, status, and MCP initialize.
 MCP_SERVER_NAME = _layer_service_label()
 _CATALOG_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CATALOG_INFLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
 _SESSION_LOCKS: dict[str, asyncio.Lock] = {}
 _LOCAL_SLOTS: asyncio.Semaphore | None = None
 _LOCAL_SLOTS_BUDGET: int | None = None
@@ -816,10 +817,16 @@ def _cli_upgrade_required_in_workers(exc: Exception) -> bool:
     markers = ("426", "upgrade required", "is outdated", "please update to version")
     original = _original_exception(exc)
     for candidate in (exc, original):
-        msg = str(candidate or "").lower()
-        if any(marker in msg for marker in markers):
-            return True
+        for text in (
+            str(candidate or ""),
+            str(getattr(candidate, "stderr_tail", "") or ""),
+        ):
+            if any(marker in text.lower() for marker in markers):
+                return True
     with contextlib.suppress(Exception):
+        last_tail = str(getattr(BUILD_ACP, "_last_stderr_tail", "") or "").lower()
+        if any(marker in last_tail for marker in markers):
+            return True
         workers = getattr(BUILD_ACP, "_workers", None) or {}
         for worker in tuple(workers.values()):
             tail = str(getattr(worker, "_stderr_tail", "") or "").lower()
@@ -843,7 +850,7 @@ def _breaker_snapshot() -> dict[str, Any]:
         snapshot[public_key] = {
             "failures": int(state.get("failures") or 0),
             "trips": int(state.get("trips") or 0),
-            "open": bool(open_until),
+            "open": bool(open_until and open_until > now),
             "retry_after_seconds": max(
                 0, round(open_until - now)
             ),
@@ -2234,11 +2241,13 @@ async def _probe_cli() -> dict[str, Any]:
 
 
 async def _catalogs(*, refresh: bool = False) -> dict[str, Any]:
-    global _CATALOG_CACHE
+    global _CATALOG_CACHE, _CATALOG_INFLIGHT
     now = time.monotonic()
     cache_key = xai_api.credential_cache_key()
     if not isinstance(_CATALOG_CACHE, dict):
         _CATALOG_CACHE = {}
+    if not isinstance(_CATALOG_INFLIGHT, dict):
+        _CATALOG_INFLIGHT = {}
     cached = _CATALOG_CACHE.get(cache_key)
     if not refresh and cached:
         cached_ready = bool(
@@ -2249,20 +2258,45 @@ async def _catalogs(*, refresh: bool = False) -> dict[str, Any]:
         cache_ttl = CATALOG_TTL_SECONDS if cached_ready else min(5, CATALOG_TTL_SECONDS)
         if now - cached[0] < cache_ttl:
             return cached[1]
-    cli, api, local = await asyncio.gather(
-        _probe_cli(), xai_api.probe_models(), _probe_local()
-    )
-    result = {
-        "cli": cli,
-        "api": api,
-        "local": local,
-        "generated_at_monotonic": now,
-    }
-    _CATALOG_CACHE[cache_key] = (now, result)
-    if len(_CATALOG_CACHE) > 32:
-        oldest = min(_CATALOG_CACHE, key=lambda key: _CATALOG_CACHE[key][0])
-        _CATALOG_CACHE.pop(oldest, None)
-    return result
+
+    loop = asyncio.get_running_loop()
+    inflight = _CATALOG_INFLIGHT.get(cache_key)
+    if inflight is not None and not inflight.done() and inflight.get_loop() is loop:
+        return await asyncio.shield(inflight)
+
+    async def _probe_all() -> dict[str, Any]:
+        api_coro = (
+            xai_api.probe_models(refresh=True) if refresh else xai_api.probe_models()
+        )
+        cli, api, local = await asyncio.gather(_probe_cli(), api_coro, _probe_local())
+        fetched_at = time.monotonic()
+        result = {
+            "cli": cli,
+            "api": api,
+            "local": local,
+            "generated_at_monotonic": fetched_at,
+        }
+        _CATALOG_CACHE[cache_key] = (fetched_at, result)
+        if len(_CATALOG_CACHE) > 32:
+            oldest = min(_CATALOG_CACHE, key=lambda key: _CATALOG_CACHE[key][0])
+            _CATALOG_CACHE.pop(oldest, None)
+        return result
+
+    task = asyncio.create_task(_probe_all())
+    _CATALOG_INFLIGHT[cache_key] = task
+    try:
+        return await asyncio.shield(task)
+    finally:
+        if task.done() and _CATALOG_INFLIGHT.get(cache_key) is task:
+            _CATALOG_INFLIGHT.pop(cache_key, None)
+        elif not task.done():
+            task.add_done_callback(
+                lambda done: (
+                    _CATALOG_INFLIGHT.pop(cache_key, None)
+                    if _CATALOG_INFLIGHT.get(cache_key) is done
+                    else None
+                )
+            )
 
 
 def _api_ids(catalogs: dict[str, Any]) -> list[str]:
@@ -4724,6 +4758,7 @@ async def _run_hive(
                 "cost_usd",
                 "parsed",
                 "v",
+                "acc",
                 "c",
                 "r",
                 "f",
@@ -5217,7 +5252,10 @@ async def _execute_team_turn(
                 plane == "auto"
                 and fallback_policy == "cross_plane"
                 and (catalogs.get("local") or {}).get("ready")
-                and (is_caller_budget_error(_original_exception(exc)) or is_caller_budget_error(exc))
+                and (
+                    is_caller_budget_error(_original_exception(exc))
+                    or is_caller_budget_error(exc)
+                )
             ):
                 result = None
             else:
@@ -7798,6 +7836,15 @@ async def _compute_readyz_snapshot() -> tuple[dict[str, Any], int]:
     )
 
 
+async def _refresh_health_cache(cache_key: tuple[Any, ...]) -> tuple[dict[str, Any], int]:
+    body, code = await _compute_readyz_snapshot()
+    _health_cache["ts"] = time.monotonic()
+    _health_cache["key"] = cache_key
+    _health_cache["body"] = dict(body)
+    _health_cache["code"] = int(code)
+    return dict(body), int(code)
+
+
 @mcp.custom_route("/readyz", methods=["GET"], include_in_schema=False)
 async def readyz(_: Request) -> JSONResponse:
     now = time.monotonic()
@@ -7807,20 +7854,70 @@ async def readyz(_: Request) -> JSONResponse:
         bool(is_cloudrun_runtime()),
         xai_api.credential_cache_key(),
     )
-    if (
-        _health_cache.get("key") == cache_key
-        and isinstance(_health_cache.get("body"), dict)
-        and (now - float(_health_cache.get("ts") or 0.0)) < HEALTH_CACHE_TTL_SECONDS
-    ):
-        return JSONResponse(
-            dict(_health_cache["body"]),
-            status_code=int(_health_cache.get("code") or 200),
-        )
-    body, code = await _compute_readyz_snapshot()
-    _health_cache["ts"] = time.monotonic()
-    _health_cache["key"] = cache_key
-    _health_cache["body"] = dict(body)
-    _health_cache["code"] = int(code)
+    cached_key = _health_cache.get("key")
+    cached_body = _health_cache.get("body")
+    age = now - float(_health_cache.get("ts") or 0.0)
+    if cached_key == cache_key and isinstance(cached_body, dict):
+        if age < HEALTH_CACHE_TTL_SECONDS:
+            return JSONResponse(
+                dict(cached_body),
+                status_code=int(_health_cache.get("code") or 200),
+            )
+        if age < HEALTH_SWR_SECONDS:
+            loop = asyncio.get_running_loop()
+            async with _HEALTH_REFRESH_LOCK:
+                existing = _health_cache.get("refresh_task")
+                if (
+                    existing is None
+                    or existing.done()
+                    or existing.get_loop() is not loop
+                ):
+                    task = asyncio.create_task(_refresh_health_cache(cache_key))
+                    _health_cache["refresh_task"] = task
+                    task.add_done_callback(
+                        lambda done: (
+                            _health_cache.__setitem__("refresh_task", None)
+                            if _health_cache.get("refresh_task") is done
+                            else None
+                        )
+                    )
+            return JSONResponse(
+                dict(cached_body),
+                status_code=int(_health_cache.get("code") or 200),
+            )
+
+    loop = asyncio.get_running_loop()
+    task_to_await: asyncio.Task[tuple[dict[str, Any], int]] | None = None
+    async with _HEALTH_REFRESH_LOCK:
+        # Re-check after acquiring _HEALTH_REFRESH_LOCK (non-blocking, released before await).
+        now_locked = time.monotonic()
+        if (
+            _health_cache.get("key") == cache_key
+            and isinstance(_health_cache.get("body"), dict)
+            and (now_locked - float(_health_cache.get("ts") or 0.0)) < HEALTH_CACHE_TTL_SECONDS
+        ):
+            return JSONResponse(
+                dict(_health_cache["body"]),
+                status_code=int(_health_cache.get("code") or 200),
+            )
+        existing = _health_cache.get("refresh_task")
+        if (
+            existing is not None
+            and not existing.done()
+            and existing.get_loop() is loop
+        ):
+            task_to_await = existing
+        else:
+            task_to_await = asyncio.create_task(_refresh_health_cache(cache_key))
+            _health_cache["refresh_task"] = task_to_await
+            task_to_await.add_done_callback(
+                lambda done: (
+                    _health_cache.__setitem__("refresh_task", None)
+                    if _health_cache.get("refresh_task") is done
+                    else None
+                )
+            )
+    body, code = await asyncio.shield(task_to_await)
     return JSONResponse(body, status_code=code)
 
 
@@ -7854,7 +7951,10 @@ async def runtimez(_: Request) -> JSONResponse:
                 "build_concurrency": "provider_managed",
                 "build_timeout_seconds": BUILD_TIMEOUT_SECONDS,
                 "local_chat_timeout_seconds": LOCAL_CHAT_TIMEOUT_SECONDS,
+                "local_turn_timeout_seconds": LOCAL_TURN_TIMEOUT_SECONDS,
                 "api_timeout_seconds": xai_api.API_TIMEOUT_SECONDS,
+                "api_chat_timeout_seconds": xai_api.API_CHAT_TIMEOUT_SECONDS,
+                "api_turn_timeout_seconds": API_TURN_TIMEOUT_SECONDS,
                 "file_list_timeout_seconds": xai_api.FILE_LIST_TIMEOUT_SECONDS,
                 "file_io_timeout_seconds": xai_api.FILE_IO_TIMEOUT_SECONDS,
                 "media_timeout_seconds": xai_api.MEDIA_TIMEOUT_SECONDS,
@@ -8072,18 +8172,39 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-def main() -> None:
+class GracefulDisconnectMiddleware:
+    """Swallow expected client disconnect exceptions cleanly without ASGI 500 tracebacks."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        import anyio
+        from starlette.requests import ClientDisconnect
+
+        disconnect_types = (
+            ClientDisconnect,
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+        )
+        try:
+            await self.app(scope, receive, send)
+        except disconnect_types:
+            return
+        except BaseExceptionGroup as exc_group:
+            _, remaining = exc_group.split(disconnect_types)
+            if remaining is not None:
+                raise remaining from None
+            return
+
+
+def _configure_http_app(mcp_server: Any = None) -> Any:
     from contextlib import asynccontextmanager
 
-    import uvicorn
-
-    validate_remote_configuration()
-    validate_local_auth_configuration()
-    validate_principal_key_configuration()
-    validate_caller_budget_configuration()
-    app = mcp.streamable_http_app()
-    # Home-mirror (default off): outermost so /healthz stays local and prefer/require
-    # can short-circuit before auth/spend when edge forwards to home.
+    target_mcp = mcp if mcp_server is None else mcp_server
+    app = target_mcp.streamable_http_app()
+    # Home-mirror (default off): outermost functional layer so /healthz stays local
+    # and prefer/require can short-circuit before auth/spend when edge forwards home.
     with contextlib.suppress(Exception):
         from .home_mirror import HomeMirrorMiddleware, home_mirror_enabled
 
@@ -8094,6 +8215,7 @@ def main() -> None:
     app.add_middleware(LocalMcpAuthMiddleware)
     app.add_middleware(RemoteOriginMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(GracefulDisconnectMiddleware)
     previous_lifespan = getattr(app.router, "lifespan_context", None)
 
     @asynccontextmanager
@@ -8103,14 +8225,33 @@ def main() -> None:
                 try:
                     yield
                 finally:
-                    await shutdown_jobs(wait_seconds=5.0)
+                    try:
+                        await shutdown_jobs(wait_seconds=5.0)
+                    finally:
+                        await BUILD_ACP.close()
+                        await xai_api.aclose_client_pool()
         else:
             try:
                 yield
             finally:
-                await shutdown_jobs(wait_seconds=5.0)
+                try:
+                    await shutdown_jobs(wait_seconds=5.0)
+                finally:
+                    await BUILD_ACP.close()
+                    await xai_api.aclose_client_pool()
 
     app.router.lifespan_context = _with_job_shutdown
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    validate_remote_configuration()
+    validate_local_auth_configuration()
+    validate_principal_key_configuration()
+    validate_caller_budget_configuration()
+    app = _configure_http_app()
     uvicorn.run(app, host=mcp.settings.host, port=mcp.settings.port)
 
 
@@ -8787,18 +8928,32 @@ async def _probe_local() -> dict[str, Any]:
             and str(b.get("role") or "") == "router"
             and b.get("model_id")
         }
-        # discovery order; never invent lead from first-string models alone
+        # discovery order; honor LOCAL_PREFERRED_MODEL and chat-fit ranking over raw models[0]
         router_models = [mid for mid in models if mid in router_bound]
+        preferred = (
+            LOCAL_PREFERRED_MODEL
+            or os.environ.get("UNIGROK_LOCAL_PREFERRED_MODEL", "").strip()
+        )
+        default_local_model: str | None = None
+        if models:
+            default_local_model = sorted(
+                models,
+                key=lambda mid: (
+                    _local_role_model_score(mid, "text_generator", preferred=preferred),
+                    models.index(mid),
+                ),
+            )[0]
         return {
             "configured": True,
             "runtime_up": True,
             "models": models,
-            "default_model": models[0] if models else None,
+            "default_model": default_local_model,
             "data_ready": data_ready,
             "ready": bool(models) and data_ready,
             "rewrite": {
                 "missing_min_roles": list(rewrite.get("missing_min_roles") or []),
                 "errors": list(rewrite.get("errors") or [])[:8],
+                "skipped_non_chat": list(rewrite.get("skipped_non_chat") or [])[:8],
             },
             "runtime_kind": runtime_kind,
             "discovered": discovered,
@@ -9243,17 +9398,6 @@ def _storm_remote_success() -> None:
     """Close storm on next successful remote call when half-open (probe success)."""
     if _STORM_429.get("half_open"):
         _storm_probe_result(True)
-
-
-_CALLER_ID_CONTEXT: ContextVar[str | None] = ContextVar("unigrok_caller_id", default=None)
-STATE = PublicStateStore()
-BUILD_ACP = GrokBuildACPManager(
-    binary=CLI_PATH,
-    auth_path=AUTH_PATH,
-    timeout_seconds=BUILD_TIMEOUT_SECONDS,
-)
-
-
 
 
 def _storm_route_tiers_gated() -> bool:

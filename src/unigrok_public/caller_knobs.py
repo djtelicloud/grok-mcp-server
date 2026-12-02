@@ -175,7 +175,7 @@ def project_effort_band(
     disable_tools: bool | list[str] | None = None,
     plane: str | None = None,
 ) -> dict[str, Any]:
-    """Project 7-band effort_band <-> (level, depth, voters, cost_tier) preserving caller overrides."""
+    """Project 7-band effort_band <-> (level, depth, voters, cost_tier), keeping overrides."""
     band = normalize_effort_band(
         effort_band,
         level=level,

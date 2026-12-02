@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -11,6 +12,32 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+def _env_bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _env_bounded_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def auth_file_inode(path: Path) -> int | None:
+    """Return ``st_ino`` for the active readable auth file, or ``None`` if unavailable."""
+    active = select_auth_path(path)
+    try:
+        st = os.stat(str(active))
+    except OSError:
+        return None
+    return int(st.st_ino)
 
 
 def is_readable_linked_file(path: Path) -> bool:
@@ -239,6 +266,7 @@ class GrokBuildWorker:
         agentic: bool,
         system_prompt: str,
         timeout_seconds: int,
+        auth_inode: int | None = None,
     ) -> None:
         self.binary = binary
         self.auth_path = auth_path
@@ -249,6 +277,7 @@ class GrokBuildWorker:
         self.agentic = agentic
         self.system_prompt = system_prompt
         self.timeout_seconds = timeout_seconds
+        self.auth_inode = auth_inode
         self.process: asyncio.subprocess.Process | None = None
         self._runtime: tempfile.TemporaryDirectory[str] | None = None
         self._work: Path | None = None
@@ -261,14 +290,18 @@ class GrokBuildWorker:
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail = ""
         self.started_at: float | None = None
+        self.last_used_at: float = time.monotonic()
         self.completed_turns = 0
         self.in_flight = 0
         self._ready = False
+        self.retired = False
 
     def _runtime_env(self) -> tuple[Path, dict[str, str]]:
         active_auth = select_auth_path(self.auth_path)
         if not is_readable_linked_file(active_auth):
             raise RuntimeError("Grok Build authentication is not initialized")
+        with contextlib.suppress(OSError):
+            self.auth_inode = int(os.stat(str(active_auth)).st_ino)
         self._runtime = tempfile.TemporaryDirectory(prefix="unigrok-build-acp-")
         root = Path(self._runtime.name)
         directories = {
@@ -572,6 +605,7 @@ class GrokBuildWorker:
             raise
         finally:
             self.in_flight -= 1
+            self.last_used_at = time.monotonic()
             state = self._turns.pop(session_id, state)
         text = state.final_text()
         stop_reason = _normalize_stop_reason(result.get("stopReason"))
@@ -609,9 +643,13 @@ class GrokBuildWorker:
         self._ready = False
         process = self.process
         self.process = None
-        for task in (self._reader_task, self._stderr_task):
-            if task is not None:
+        tasks: list[asyncio.Task[None]] = []
+        for attr in ("_reader_task", "_stderr_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None and not task.done():
                 task.cancel()
+                tasks.append(task)
         if process is not None and process.returncode is None:
             process.terminate()
             try:
@@ -620,6 +658,8 @@ class GrokBuildWorker:
                 process.kill()
                 await process.wait()
         self._fail_pending(RuntimeError("Grok Build ACP runtime closed"))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self._runtime is not None:
             self._runtime.cleanup()
             self._runtime = None
@@ -634,16 +674,63 @@ class GrokBuildWorker:
             "uptime_seconds": (
                 round(time.monotonic() - self.started_at, 3) if self.started_at is not None else 0
             ),
+            "retired": self.retired,
         }
 
 
 class GrokBuildACPManager:
-    def __init__(self, *, binary: str, auth_path: Path, timeout_seconds: int) -> None:
+    def __init__(
+        self,
+        *,
+        binary: str,
+        auth_path: Path,
+        timeout_seconds: int,
+        max_workers: int | None = None,
+        idle_ttl_s: float | None = None,
+    ) -> None:
         self.binary = binary
         self.auth_path = auth_path
         self.timeout_seconds = timeout_seconds
+        self.max_workers = (
+            max(1, int(max_workers))
+            if max_workers is not None
+            else _env_bounded_int("UNIGROK_ACP_MAX_WORKERS", 4, 1, 64)
+        )
+        self.idle_ttl_s = (
+            max(0.001, float(idle_ttl_s))
+            if idle_ttl_s is not None
+            else _env_bounded_float("UNIGROK_ACP_IDLE_TTL_SECONDS", 300.0, 1.0, 86400.0)
+        )
         self._workers: dict[tuple[Any, ...], GrokBuildWorker] = {}
+        self._retired_workers: set[GrokBuildWorker] = set()
+        self._last_stderr_tail = ""
         self._lock = asyncio.Lock()
+
+    @staticmethod
+    def _worker_key(
+        *,
+        auth_inode: int | None,
+        model: str | None,
+        effort: str | None,
+        max_turns: int,
+        allow_web: bool,
+        agentic: bool,
+        system_prompt: str,
+    ) -> tuple[Any, ...]:
+        prompt_hash = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()
+        return (auth_inode, prompt_hash, model, effort, max_turns, allow_web, agentic)
+
+    async def _retire_or_collect(
+        self,
+        worker: GrokBuildWorker,
+        to_close: list[GrokBuildWorker],
+    ) -> None:
+        if worker.in_flight <= 0:
+            self._retired_workers.discard(worker)
+            to_close.append(worker)
+        else:
+            worker.retired = True
+            self._retired_workers.add(worker)
 
     async def run(
         self,
@@ -657,10 +744,72 @@ class GrokBuildACPManager:
         system_prompt: str,
     ) -> dict[str, Any]:
         resolved_binary = shutil.which(self.binary) or self.binary
-        key = (model, effort, max_turns, allow_web, agentic, system_prompt)
+        live_inode = auth_file_inode(self.auth_path)
+        key = self._worker_key(
+            auth_inode=live_inode,
+            model=model,
+            effort=effort,
+            max_turns=max_turns,
+            allow_web=allow_web,
+            agentic=agentic,
+            system_prompt=system_prompt,
+        )
+        to_close: list[GrokBuildWorker] = []
         async with self._lock:
+            now = time.monotonic()
+            # 1. Reap idle TTL-expired workers.
+            expired_keys = [
+                k
+                for k, w in self._workers.items()
+                if w.in_flight <= 0 and (now - w.last_used_at) >= self.idle_ttl_s
+            ]
+            for k in expired_keys:
+                w = self._workers.pop(k, None)
+                if w is not None:
+                    to_close.append(w)
+
+            # 2. Evict or defer-retire workers whose auth_inode rotated.
+            rotated_keys = [
+                k for k, w in self._workers.items() if w.auth_inode != live_inode
+            ]
+            for k in rotated_keys:
+                w = self._workers.pop(k, None)
+                if w is not None:
+                    await self._retire_or_collect(w, to_close)
+
+            # 3. Reap any retired workers whose in_flight drained to 0.
+            for w in tuple(self._retired_workers):
+                if w.in_flight <= 0:
+                    self._retired_workers.discard(w)
+                    to_close.append(w)
+
             worker = self._workers.get(key)
+            if worker is not None and (
+                worker.retired
+                or (worker.process is not None and worker.process.returncode is not None)
+            ):
+                self._workers.pop(key, None)
+                await self._retire_or_collect(worker, to_close)
+                worker = None
+
             if worker is None:
+                # 4. Enforce bounded max_workers via LRU idle eviction (or deferred retirement).
+                while len(self._workers) >= self.max_workers:
+                    idle_items = [
+                        (k, w) for k, w in self._workers.items() if w.in_flight <= 0
+                    ]
+                    if idle_items:
+                        lru_key, lru_worker = min(
+                            idle_items, key=lambda item: item[1].last_used_at
+                        )
+                        self._workers.pop(lru_key, None)
+                        to_close.append(lru_worker)
+                    else:
+                        lru_key, lru_worker = min(
+                            self._workers.items(), key=lambda item: item[1].last_used_at
+                        )
+                        self._workers.pop(lru_key, None)
+                        await self._retire_or_collect(lru_worker, to_close)
                 worker = GrokBuildWorker(
                     binary=resolved_binary,
                     auth_path=self.auth_path,
@@ -671,19 +820,44 @@ class GrokBuildACPManager:
                     agentic=agentic,
                     system_prompt=system_prompt,
                     timeout_seconds=self.timeout_seconds,
+                    auth_inode=live_inode,
                 )
                 self._workers[key] = worker
+            worker.last_used_at = now
+
+        if to_close:
+            await asyncio.gather(*(w.close() for w in to_close), return_exceptions=True)
+
         try:
             return await worker.run(prompt)
         except Exception as exc:
+            stderr_tail = str(getattr(worker, "_stderr_tail", "") or "").strip()
+            if stderr_tail:
+                tail_slice = stderr_tail[-1000:]
+                self._last_stderr_tail = tail_slice
+                with contextlib.suppress(Exception):
+                    exc.stderr_tail = tail_slice  # type: ignore[attr-defined]
+                if stderr_tail.lower() not in str(exc).lower():
+                    with contextlib.suppress(Exception):
+                        if isinstance(exc, RuntimeError) and exc.args:
+                            exc.args = (
+                                f"{exc.args[0]} (stderr: {stderr_tail[-300:]})",
+                                *exc.args[1:],
+                            )
             if (
                 not worker._ready
                 or worker.process is None
                 or worker.process.returncode is not None
             ):
+                popped_dead = False
                 async with self._lock:
                     if self._workers.get(key) is worker:
                         self._workers.pop(key, None)
+                        popped_dead = True
+                    self._retired_workers.discard(worker)
+                if popped_dead and worker.in_flight <= 0:
+                    with contextlib.suppress(Exception):
+                        await worker.close()
             # Same-plane recovery: one forced toolless Build profile avoids
             # cli_cancelled → API fallback (the main benchmark latency killer).
             message = str(exc).lower()
@@ -708,11 +882,21 @@ class GrokBuildACPManager:
                 }
                 return recovery
             raise
+        finally:
+            worker.last_used_at = time.monotonic()
+            if worker.retired and worker.in_flight <= 0:
+                async with self._lock:
+                    if self._workers.get(key) is worker:
+                        self._workers.pop(key, None)
+                    self._retired_workers.discard(worker)
+                with contextlib.suppress(Exception):
+                    await worker.close()
 
     async def close(self) -> None:
         async with self._lock:
-            workers = list(self._workers.values())
+            workers = list(self._workers.values()) + list(self._retired_workers)
             self._workers.clear()
+            self._retired_workers.clear()
         await asyncio.gather(*(worker.close() for worker in workers), return_exceptions=True)
 
     def metrics(self) -> dict[str, Any]:
@@ -722,6 +906,10 @@ class GrokBuildACPManager:
             "provider_managed_concurrency": True,
             "worker_profiles": len(workers),
             "ready_workers": sum(1 for worker in workers if worker["ready"]),
-            "in_flight": sum(int(worker["in_flight"]) for worker in workers),
+            "in_flight": sum(int(worker["in_flight"]) for worker in workers)
+            + sum(int(w.in_flight) for w in self._retired_workers),
             "completed_turns": sum(int(worker["completed_turns"]) for worker in workers),
+            "retired_workers": len(self._retired_workers),
+            "max_workers": self.max_workers,
+            "idle_ttl_s": self.idle_ttl_s,
         }

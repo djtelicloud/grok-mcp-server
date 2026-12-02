@@ -719,7 +719,7 @@ def test_circuit_breaker_opens_and_recovers(monkeypatch: pytest.MonkeyPatch) -> 
 
     breakers[key]["open_until"] = server.time.monotonic() - 1
     expired = server._breaker_snapshot()["cli:grok-live"]
-    assert expired["open"] is True
+    assert expired["open"] is False
     assert expired["retry_after_seconds"] == 0
     probe = server._breaker_before_call("cli", "grok-live")
     assert probe.probe is True

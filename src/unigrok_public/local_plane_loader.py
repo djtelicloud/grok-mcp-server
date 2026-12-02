@@ -74,6 +74,7 @@ class LoadReport:
     missing_min_roles: tuple[str, ...]
     errors: tuple[str, ...]
     ready_candidate: bool
+    skipped_non_chat: tuple[str, ...] = ()
 
 
 @dataclass
@@ -996,6 +997,7 @@ def rewrite_at_load(
     with ``filled=0``.
     """
     errors: list[str] = []
+    skipped_non_chat: list[str] = []
     binds: list[BindResult] = []
     now = now_iso or _utc_now_iso()
     now_dt = _parse_iso(now) or datetime.now(UTC)
@@ -1008,7 +1010,7 @@ def rewrite_at_load(
         for m in discovered:
             family = resolve_family(conn, m.model_id, m.raw_name)
             if not family:
-                errors.append(f"no_family:{m.model_id}")
+                skipped_non_chat.append(m.model_id)
                 continue
             roles = roles_for_family(conn, family)
             if not roles:
@@ -1051,6 +1053,10 @@ def rewrite_at_load(
             )
         )
         ready = len(missing) == 0 and plane_data_ready(conn)
+        if not ready and not binds:
+            errors.extend(f"no_family:{mid}" for mid in skipped_non_chat)
+        elif not ready and skipped_non_chat and not errors:
+            errors.extend(f"no_family:{mid}" for mid in skipped_non_chat)
         conn.execute("COMMIT")
         return LoadReport(
             ok=(not errors) or ready,
@@ -1058,6 +1064,7 @@ def rewrite_at_load(
             missing_min_roles=missing,
             errors=tuple(errors),
             ready_candidate=ready,
+            skipped_non_chat=tuple(skipped_non_chat),
         )
     except Exception as e:
         try:
@@ -1709,7 +1716,9 @@ def probe_local_combined_rss_mb(
             live_mb = float(raw_res)
             components = {"combined": round(live_mb, 2)}
         if live_mb <= 0.0:
-            raise LocalRssProbeError("anon RSS probe returned non-positive reading (0.0 MB rejected)")
+            raise LocalRssProbeError(
+                "anon RSS probe returned non-positive reading (0.0 MB rejected)"
+            )
     except Exception as exc:
         probe_err = exc
         live_mb = None
@@ -1765,7 +1774,7 @@ def probe_local_combined_rss_mb(
 
 
 async def async_probe_local_combined_rss_mb(**kwargs: Any) -> dict[str, Any]:
-    """Non-blocking async wrapper running :func:`probe_local_combined_rss_mb` via ``asyncio.to_thread``."""
+    """Run :func:`probe_local_combined_rss_mb` off the event loop via ``asyncio.to_thread``."""
     import asyncio
 
     return await asyncio.to_thread(probe_local_combined_rss_mb, **kwargs)

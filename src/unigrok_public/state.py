@@ -751,6 +751,7 @@ class PublicStateStore:
                 "ready_candidate": report.ready_candidate,
                 "missing_min_roles": list(report.missing_min_roles),
                 "errors": list(report.errors),
+                "skipped_non_chat": list(report.skipped_non_chat),
                 "binds": [
                     {
                         "model_id": bind.model_id,

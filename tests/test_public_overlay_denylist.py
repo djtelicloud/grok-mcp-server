@@ -14,6 +14,7 @@ import marshal
 import pathlib
 import py_compile
 import re
+import shutil
 import subprocess
 import tarfile
 import zipfile
@@ -121,7 +122,7 @@ def scan_payload_bytes(
     pyc_text = ""
     if basename.endswith(".pyc") and len(data) > 16:
         try:
-            code_obj = marshal.loads(data[16:])
+            code_obj = marshal.loads(data[16:])  # noqa: S302
             strings = _extract_code_strings(code_obj)
             pyc_text = "\n".join(strings)
             if allow_upstream_docstring and is_server_mod:
@@ -135,8 +136,8 @@ def scan_payload_bytes(
 
     for token in FORBIDDEN_PRIVATE_TOKENS:
         if token.isdigit():
-            # Numeric port tokens: match on non-alphanumeric/non-hex boundaries so random SHA hex digits don't false-trigger,
-            # while ":9999", "9999", "port=9999", etc. always trigger.
+            # Numeric port tokens: match non-hex boundaries so random SHA hex digits
+            # don't false-trigger, while ":9999", "9999", "port=9999" always trigger.
             pattern = rf"(?:^|[^0-9a-fA-F]){re.escape(token)}(?:$|[^0-9a-fA-F])"
             if re.search(pattern, combined_text):
                 hits.append(f"forbidden_port_token:{logical_path}:{token}")
@@ -189,7 +190,9 @@ def scan_wheel_bytes(wheel_bytes: bytes, *, wheel_name: str = "package.whl") -> 
     return hits
 
 
-def scan_docker_image_tar(image_tar_stream: pathlib.Path | str | io.BufferedReader | Any) -> dict[str, Any]:
+def scan_docker_image_tar(
+    image_tar_stream: pathlib.Path | str | io.BufferedReader | Any,
+) -> dict[str, Any]:
     """Stream-scan a ``docker image save`` tarball across all image layers."""
     if isinstance(image_tar_stream, (pathlib.Path, str)):
         with pathlib.Path(image_tar_stream).open("rb") as fh:
@@ -224,7 +227,7 @@ def scan_docker_image_tar(image_tar_stream: pathlib.Path | str | io.BufferedRead
                                     hits.append(f"layer_path_token:{name}:{lpath}:{token}")
                             if not lmember.isfile():
                                 continue
-                            # Focus content scan on app, unigrok_public, wheels, pyc, and config files
+                            # Focus content scan on app, unigrok_public, wheels, pyc, and config
                             lbase = pathlib.PurePosixPath(lpath).name
                             if lbase in PRIVATE_OVERLAY_FILENAMES:
                                 hits.append(f"layer_forbidden_file:{name}:{lpath}")
@@ -247,7 +250,7 @@ def scan_docker_image_tar(image_tar_stream: pathlib.Path | str | io.BufferedRead
                                     )
                                 )
                 except tarfile.TarError:
-                    # JSON config/manifest OCI blobs are not tar archives; scan as JSON if applicable
+                    # JSON config/manifest OCI blobs are not tar archives; scan JSON
                     if raw.lstrip().startswith(b"{"):
                         files_scanned += 1
                         hits.extend(
@@ -301,9 +304,11 @@ def test_public_src_and_bytecode_zero_denylist_hits(tmp_path: pathlib.Path) -> N
 
 def test_git_diff_against_upstream_baseline_zero_denylist_hits() -> None:
     """Verify git diff against upstream baseline c48e31faf9d7 has zero forbidden tokens."""
+    git_bin = shutil.which("git")
+    assert git_bin is not None, "git executable is required"
     proc = subprocess.run(
         [
-            "git",
+            git_bin,
             "-C",
             str(REPO_ROOT),
             "diff",
@@ -333,7 +338,7 @@ def test_denylist_detector_catches_synthetic_violations(tmp_path: pathlib.Path) 
     """Prove hit-detection catches synthetic forbidden tokens, .pyc, wheel entries, and SHA-256."""
     # 1. Synthetic text token hit
     for tok in FORBIDDEN_PRIVATE_TOKENS:
-        sample = f"config = '{tok}'\n".encode("utf-8")
+        sample = f"config = '{tok}'\n".encode()
         detected = scan_payload_bytes(sample, logical_path="synthetic.py")
         assert detected, f"Failed to detect synthetic forbidden token: {tok}"
 
@@ -374,7 +379,7 @@ def test_denylist_detector_catches_synthetic_violations(tmp_path: pathlib.Path) 
     # 6. Synthetic Docker layer tar hit
     layer_buf = io.BytesIO()
     with tarfile.open(fileobj=layer_buf, mode="w") as ltf:
-        payload = f"path = '{FORBIDDEN_PRIVATE_TOKENS[11]}'\n".encode("utf-8")
+        payload = f"path = '{FORBIDDEN_PRIVATE_TOKENS[11]}'\n".encode()
         ti = tarfile.TarInfo("app/src/unigrok_public/leak.py")
         ti.size = len(payload)
         ltf.addfile(ti, io.BytesIO(payload))
