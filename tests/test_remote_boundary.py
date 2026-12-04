@@ -299,7 +299,9 @@ def test_cloudrun_media_unavailable_result_respects_remote_boundary(
     (
         ("review_pull_request", "unigrok:connect unigrok:review"),
         ("agent_result", "unigrok:connect"),
-        ("grok_mcp_status", "unigrok:connect unigrok:status"),
+        ("grok_mcp_status", "unigrok:connect"),
+        ("list_sessions", "unigrok:connect"),
+        ("session_history", "unigrok:connect"),
         ("agent", "unigrok:connect unigrok:invoke"),
         ("unknown_future_tool", "unigrok:connect unigrok:invoke"),
     ),
@@ -383,10 +385,11 @@ async def test_oauth_middleware_rejects_authenticated_token_without_tool_scope(
     remote_oauth_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     principal = _canonical_principal("reviewer")
+    observed: list[str] = []
 
     async def connect_only(bearer: str, required: str) -> dict[str, Any]:
         assert bearer == "opaque-value"
-        assert required == "unigrok:connect"
+        observed.append(required)
         return {"unigrok_principal": principal, "scope": "unigrok:connect"}
 
     monkeypatch.setattr(remote_auth, "introspect_oauth_token", connect_only)
@@ -412,9 +415,57 @@ async def test_oauth_middleware_rejects_authenticated_token_without_tool_scope(
 
     assert status == 401
     assert json.loads(response_body) == {"error": "unauthorized"}
+    assert observed == ["unigrok:connect", "unigrok:connect unigrok:review"]
     assert headers["www-authenticate"].endswith(
         'scope="unigrok:connect unigrok:review"'
     )
+
+
+async def test_oauth_middleware_retries_when_connect_scope_is_narrow(
+    remote_oauth_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    principal = _canonical_principal("operator")
+    observed: list[str] = []
+
+    async def widen(bearer: str, required: str) -> dict[str, Any]:
+        assert bearer == "opaque-value"
+        observed.append(required)
+        if required == "unigrok:connect":
+            return {"unigrok_principal": principal, "scope": "unigrok:connect"}
+        return {
+            "unigrok_principal": principal,
+            "scope": "unigrok:connect unigrok:invoke",
+        }
+
+    monkeypatch.setattr(remote_auth, "introspect_oauth_token", widen)
+
+    async def downstream(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        observed.append("downstream")
+        await JSONResponse({"ok": True})(scope, receive, send)
+
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "agent", "arguments": {}},
+        }
+    ).encode()
+    status, _, response_body = await _asgi_exchange(
+        remote_auth.RemoteOAuthMiddleware(downstream),
+        path="/mcp",
+        method="POST",
+        body_chunks=(body,),
+        headers=((b"authorization", b"Bearer opaque-value"),),
+    )
+
+    assert status == 200
+    assert json.loads(response_body) == {"ok": True}
+    assert observed == [
+        "unigrok:connect",
+        "unigrok:connect unigrok:invoke",
+        "downstream",
+    ]
 
 
 async def test_oauth_middleware_replays_body_and_propagates_canonical_claims(
@@ -507,6 +558,44 @@ async def test_oauth_introspection_allowlists_claims_from_hostile_payload(
         "unigrok_auth": "oauth",
     }
     assert marker not in json.dumps(claims, sort_keys=True)
+
+
+async def test_oauth_introspection_accepts_scope_array(
+    remote_oauth_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Response:
+        status_code = 200
+        content = b"{}"
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "active": True,
+                "scope": ["unigrok:connect", "unigrok:invoke"],
+                "iss": AUTHORIZATION_SERVER,
+                "sub": "array-scope",
+                "aud": PUBLIC_RESOURCE,
+            }
+
+    class Client:
+        async def __aenter__(self) -> Client:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def post(self, *_args: Any, **_kwargs: Any) -> Response:
+            return Response()
+
+    monkeypatch.setattr(remote_auth.httpx, "AsyncClient", lambda **_kwargs: Client())
+    remote_auth._oauth_introspection_tasks.clear()
+
+    claims = await remote_auth.introspect_oauth_token(
+        "array-token", "unigrok:connect"
+    )
+
+    assert claims is not None
+    assert claims["scope"] == "unigrok:connect unigrok:invoke"
+    assert claims["unigrok_principal"] == _canonical_principal("array-scope")
 
 
 async def test_oauth_middleware_logs_constant_route_provenance(
@@ -1056,3 +1145,143 @@ def test_canonical_oauth_principal_rejects_unpaired_surrogates(
     remote_oauth_env: None,
 ) -> None:
     assert remote_auth.canonical_oauth_principal(AUTHORIZATION_SERVER, "\ud800") is None
+
+
+@pytest.mark.asyncio
+async def test_non_owner_connect_token_cannot_list_or_read_ops_or_ide_sessions(
+    tmp_path: Path,
+    remote_oauth_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unigrok_public import ground_visibility
+
+    tenant_db = tmp_path / "state_tenants.db"
+    ops_db = tmp_path / "state_ops.db"
+    monkeypatch.setenv("UNIGROK_STATE_PATH", str(tenant_db))
+    monkeypatch.setenv("UNIGROK_OPS_STATE_PATH", str(ops_db))
+    monkeypatch.setenv("UNIGROK_OWNER_SUBJECTS", "owner-subject")
+    ground_visibility._OPS_STORES.clear()
+
+    store = PublicStateStore(tenant_db, partition="tenants")
+    ops_store = PublicStateStore(ops_db, partition="ops")
+    monkeypatch.setattr(server, "STATE", store)
+
+    non_owner = _canonical_principal("non-owner-connect")
+    non_owner_prefix = tenant_prefix(non_owner)
+    assert non_owner_prefix is not None
+    await store.append_turn(f"{non_owner_prefix}mine", "q", "a")
+    await ops_store.append_turn("ops-global-20261204", "secret ops", "logged")
+    await ops_store.append_turn("ide-global-20261204", "secret ide", "logged")
+
+    original_list = PublicStateStore.list_sessions
+    original_load = PublicStateStore.load_messages
+    ground_visibility._patch_list_sessions()
+    ground_visibility._patch_load_messages()
+    try:
+        tok = set_active_principal(non_owner)
+        try:
+            listed = await server.list_sessions(limit=50)
+            names = [row["name"] for row in listed["sessions"]]
+            assert names == ["mine"]
+            assert not any(n.startswith(("ide-", "ops-")) for n in names)
+            assert (await server.session_history("ide-global-20261204"))["count"] == 0
+            assert (await server.session_history("ops-global-20261204"))["count"] == 0
+            assert await store.load_messages("ide-global-20261204") == []
+            assert await store.load_messages("ops-global-20261204") == []
+        finally:
+            reset_active_principal(tok)
+
+        # Empty allowlist denies everyone
+        monkeypatch.setenv("UNIGROK_OWNER_SUBJECTS", "")
+        owner = _canonical_principal("owner-subject")
+        tok_owner = set_active_principal(owner)
+        try:
+            assert await store.load_messages("ops-global-20261204") == []
+        finally:
+            reset_active_principal(tok_owner)
+    finally:
+        PublicStateStore.list_sessions = original_list  # type: ignore[method-assign]
+        PublicStateStore.load_messages = original_load  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_proxy_trace_and_crash_error_bodies_redact_secrets(
+    remote_oauth_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unigrok_public import home_mirror
+    from unigrok_public.state import redact_json_value, redact_secrets
+
+    secret_oauth = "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6"  # noqa: S105
+    secret_xai = "xai-synthetic-secret-token-1234567890"  # noqa: S105
+    secret_bearer = "Bearer synthetic-bearer-token-9999"  # noqa: S105
+
+    # 1. Crash middleware never leaks exception strings, tracebacks, or secrets
+    async def crashing_app(_scope: Any, _receive: Any, _send: Any) -> None:
+        raise RuntimeError(f"db crash {secret_oauth} {secret_xai} {secret_bearer}")
+
+    status, _headers, crash_body = await _asgi_exchange(
+        server.RedactedCrashMiddleware(crashing_app),
+        path="/mcp",
+        method="POST",
+    )
+    assert status == 500
+    crash_text = crash_body.decode("utf-8")
+    assert json.loads(crash_text) == {
+        "error": "internal_server_error",
+        "detail": "RuntimeError",
+    }
+    for leak in (secret_oauth, secret_xai, secret_bearer, "Traceback", "db crash"):
+        assert leak not in crash_text
+
+    # 2. HomeMirrorMiddleware proxy error redacts upstream 500 tracebacks/secrets
+    monkeypatch.setenv("UNIGROK_HOME_MIRROR_MODE", "require")
+    monkeypatch.setenv("UNIGROK_HOME_MIRROR_URL", "https://home.example.test")
+
+    class UpstreamErrorResponse:
+        status_code = 500
+        headers = type(
+            "H",
+            (),
+            {"multi_items": staticmethod(lambda: [("content-type", "text/plain")])},
+        )()
+
+        async def aread(self) -> bytes:
+            return (
+                f"Traceback (most recent call last):\n  client_secret={secret_oauth} "
+                f"{secret_xai}"
+            ).encode()
+
+        async def aclose(self) -> None:
+            return None
+
+    class ProxyClient:
+        is_closed = False
+
+        def build_request(self, *_args: Any, **_kwargs: Any) -> object:
+            return object()
+
+        async def send(self, *_args: Any, **_kwargs: Any) -> UpstreamErrorResponse:
+            return UpstreamErrorResponse()
+
+    mw = home_mirror.HomeMirrorMiddleware(crashing_app)
+    mw._client = ProxyClient()  # type: ignore[assignment]
+    p_status, _p_headers, p_body = await _asgi_exchange(mw, path="/mcp", method="POST")
+    assert p_status == 500
+    p_text = p_body.decode("utf-8")
+    assert json.loads(p_text) == {"error": "upstream_error", "status": 500}
+    assert secret_oauth not in p_text
+    assert secret_xai not in p_text
+    assert "Traceback" not in p_text
+
+    # 3. Trace / structured error payload redaction
+    redacted_text = redact_secrets(
+        f"trace error client_secret={secret_oauth} auth={secret_bearer} key={secret_xai}"
+    )
+    assert secret_oauth not in redacted_text
+    assert secret_xai not in redacted_text
+    assert "synthetic-bearer-token-9999" not in redacted_text
+    structured = redact_json_value(
+        {"client_secret": secret_oauth, "nested": {"trace": secret_xai}}
+    )
+    assert structured == {"client_secret": "[REDACTED]", "nested": {"trace": "[REDACTED_TOKEN]"}}

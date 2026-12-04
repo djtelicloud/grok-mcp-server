@@ -1,0 +1,9 @@
+.git
+.venv
+tests
+bench-results
+docs
+**/__pycache__
+**/*.pyc
+**/.DS_Store
+client_secret_*.json

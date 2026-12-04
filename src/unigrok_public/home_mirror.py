@@ -187,6 +187,38 @@ class HomeMirrorMiddleware:
             out_headers.append((key.encode("latin-1"), value.encode("latin-1")))
         out_headers.append((b"x-unigrok-home-mirror", b"proxied"))
 
+        if resp.status_code >= 500:
+            try:
+                raw_err = await resp.aread()
+            finally:
+                await resp.aclose()
+            from .state import redact_secrets
+
+            err_text = raw_err[:65_536].decode("utf-8", errors="replace")
+            if "traceback (most recent call last)" in err_text.lower():
+                safe_body = json.dumps(
+                    {"error": "upstream_error", "status": resp.status_code},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                filtered_headers = [
+                    (k, v)
+                    for k, v in out_headers
+                    if k.lower() != b"content-type"
+                ]
+                filtered_headers.append((b"content-type", b"application/json"))
+                out_headers = filtered_headers
+            else:
+                safe_body = redact_secrets(err_text).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": resp.status_code,
+                    "headers": out_headers,
+                }
+            )
+            await send({"type": "http.response.body", "body": safe_body, "more_body": False})
+            return
+
         await send(
             {
                 "type": "http.response.start",

@@ -8198,6 +8198,59 @@ class GracefulDisconnectMiddleware:
             return
 
 
+class RedactedCrashMiddleware:
+    """Catch unhandled ASGI crashes in Cloud Run without leaking secrets or tracebacks."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        import anyio
+        from starlette.requests import ClientDisconnect
+
+        disconnect_types = (
+            ClientDisconnect,
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+        )
+        started = False
+
+        async def tracking_send(message: dict[str, Any]) -> None:
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracking_send)
+        except disconnect_types:
+            raise
+        except BaseExceptionGroup as exc_group:
+            _, remaining = exc_group.split(disconnect_types)
+            if remaining is None:
+                raise
+            if started:
+                return
+            response = JSONResponse(
+                {"error": "internal_server_error", "detail": type(remaining).__name__},
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+            await response(scope, receive, send)
+        except Exception as exc:
+            if started:
+                return
+            response = JSONResponse(
+                {"error": "internal_server_error", "detail": type(exc).__name__},
+                status_code=500,
+                headers={"Cache-Control": "no-store"},
+            )
+            await response(scope, receive, send)
+
+
 def _configure_http_app(mcp_server: Any = None) -> Any:
     from contextlib import asynccontextmanager
 
@@ -8210,11 +8263,17 @@ def _configure_http_app(mcp_server: Any = None) -> Any:
 
         if home_mirror_enabled():
             app.add_middleware(HomeMirrorMiddleware)
+    if is_cloudrun_runtime():
+        from .ground_visibility import _IdeCallLog
+
+        app.add_middleware(_IdeCallLog)
     app.add_middleware(CallerIdentityMiddleware)
     app.add_middleware(RemoteOAuthMiddleware)
     app.add_middleware(LocalMcpAuthMiddleware)
     app.add_middleware(RemoteOriginMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
+    if is_cloudrun_runtime():
+        app.add_middleware(RedactedCrashMiddleware)
     app.add_middleware(GracefulDisconnectMiddleware)
     previous_lifespan = getattr(app.router, "lifespan_context", None)
 
@@ -8247,6 +8306,13 @@ def _configure_http_app(mcp_server: Any = None) -> Any:
 def main() -> None:
     import uvicorn
 
+    from .durable_state import install as install_durable_state
+    from .ground_visibility import install as install_ground_visibility
+    from .ground_visibility import seed_routine
+
+    install_ground_visibility()
+    install_durable_state()
+    seed_routine()
     validate_remote_configuration()
     validate_local_auth_configuration()
     validate_principal_key_configuration()

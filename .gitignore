@@ -12,3 +12,4 @@ htmlcov/
 dist/
 build/
 local-backups/
+client_secret_*.json

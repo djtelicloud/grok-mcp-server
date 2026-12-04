@@ -50,6 +50,8 @@ _STATUS_TOOLS = frozenset(
         "grok_mcp_status",
         "list_models",
         "benchmark_status",
+        "list_sessions",
+        "session_history",
     }
 )
 _OAUTH_SCOPE_RE = re.compile(r"^[\x21\x23-\x5B\x5D-\x7E]{1,128}$")
@@ -338,6 +340,32 @@ def _extract_bearer(value: str | None) -> str | None:
     return token if token and len(token) <= 8_192 else None
 
 
+def _granted_scope_set(scopes: Any) -> set[str] | None:
+    """Accept the RFC 7662 string or the array Control and service tokens emit."""
+    if isinstance(scopes, str):
+        parts = scopes.split()
+    elif (
+        isinstance(scopes, list)
+        and len(scopes) <= 32
+        and all(isinstance(item, str) and item.strip() for item in scopes)
+    ):
+        parts = [item.strip() for item in scopes]
+    else:
+        return None
+    if any(not _OAUTH_SCOPE_RE.fullmatch(item) for item in parts):
+        return None
+    return set(parts)
+
+
+def _scope_text(scopes: Any) -> str | None:
+    if isinstance(scopes, str):
+        return scopes if _granted_scope_set(scopes) is not None else None
+    granted = _granted_scope_set(scopes)
+    if granted is None or not isinstance(scopes, list):
+        return None
+    return " ".join(item.strip() for item in scopes)
+
+
 def _tool_scope(name: Any) -> str:
     tool = str(name or "")
     if tool == "agent_result":
@@ -347,7 +375,9 @@ def _tool_scope(name: Any) -> str:
     if tool == "review_pull_request":
         return "unigrok:review"
     if tool in _STATUS_TOOLS:
-        return "unigrok:status"
+        # Ground's OAuth sign-in is granted unigrok:connect. Status reads,
+        # the session list, and one session read stay on that grant.
+        return "unigrok:connect"
     return "unigrok:invoke"
 
 
@@ -424,7 +454,10 @@ async def _perform_oauth_introspection(
     if active is not True:
         raise OAuthIntrospectionUnavailable("oauth_control_missing_active")
     scopes = payload.get("scope")
-    granted = set(scopes.split()) if isinstance(scopes, str) else set()
+    granted = _granted_scope_set(scopes)
+    scope_text = _scope_text(scopes)
+    if granted is None or scope_text is None:
+        return None
     if not set(required.split()).issubset(granted):
         return None
     principal = canonical_oauth_principal(payload.get("iss"), payload.get("sub"))
@@ -445,7 +478,7 @@ async def _perform_oauth_introspection(
         return None
     claims: dict[str, Any] = {
         "active": True,
-        "scope": scopes,
+        "scope": scope_text,
         "unigrok_principal": principal,
         "unigrok_auth": "oauth",
     }
@@ -637,12 +670,29 @@ class RemoteOAuthMiddleware:
 
         required = required_scope(path, body)
         if claims is not None:
-            granted = claims.get("scope")
-            granted_scopes = set(granted.split()) if isinstance(granted, str) else set()
+            granted_scopes = _granted_scope_set(claims.get("scope")) or set()
             if not set(required.split()).issubset(granted_scopes):
-                # Token already authenticated (connect phase or service match) but
-                # lacks the tool scope — hard deny, do not re-introspect.
-                claims = None
+                # The connect check asks only for unigrok:connect. Control may
+                # echo that narrow scope. Ask once with the real tool scope
+                # before denying an OAuth token. Service tokens do not widen.
+                if auth_kind == "oauth" and token:
+                    try:
+                        claims = await introspect_oauth_token(token, required)
+                    except OAuthIntrospectionUnavailable:
+                        logger.warning(
+                            "oauth control_unavailable path=%s scope=%s",
+                            path,
+                            required,
+                        )
+                        await _oauth_unavailable_response()(scope, receive, send)
+                        return
+                    granted_scopes = _granted_scope_set(
+                        claims.get("scope") if claims is not None else None
+                    ) or set()
+                    if not set(required.split()).issubset(granted_scopes):
+                        claims = None
+                else:
+                    claims = None
         else:
             claims = match_service_token(token)
             if claims is not None:

@@ -59,7 +59,11 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "Bearer [REDACTED]",
     ),
     (
-        re.compile(r"\b(?:xai-|sk-(?:proj-)?|gh[opusr]_)[A-Za-z0-9_-]{12,}\b"),
+        re.compile(r"\b(?:xai-|sk-(?:proj-)?|gh[opusr]_|GOCSPX-)[A-Za-z0-9_-]{12,}\b"),
+        "[REDACTED_TOKEN]",
+    ),
+    (
+        re.compile(r"\bya29\.[A-Za-z0-9._-]{20,}\b"),
         "[REDACTED_TOKEN]",
     ),
     (
@@ -283,17 +287,39 @@ class PublicStateStore:
     inheriting any IDE, Git, shell, or provider state.
     """
 
-    def __init__(self, path: str | Path | None = None) -> None:
-        configured = (
-            path
-            or os.environ.get("UNIGROK_STATE_PATH")
-            or (
-                Path(os.environ["UNIGROK_STATE_DIR"]) / "public-state.db"
-                if os.environ.get("UNIGROK_STATE_DIR")
-                else None
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        partition: str | None = None,
+    ) -> None:
+        self.partition = partition
+        if path is None and partition == "ops":
+            from .durable_state import _local_ops_db
+
+            configured: str | Path = _local_ops_db()
+        elif path is None and os.environ.get("UNIGROK_TENANT_STATE_PATH"):
+            configured = os.environ["UNIGROK_TENANT_STATE_PATH"]
+        else:
+            default_dir_db = (
+                "state_tenants.db"
+                if (
+                    partition == "tenants"
+                    or os.environ.get("UNIGROK_RUNTIME", "").strip().lower() == "cloudrun"
+                    or bool(os.environ.get("UNIGROK_DURABLE_DIR", "").strip())
+                )
+                else "public-state.db"
             )
-            or (Path.home() / ".local" / "share" / "unigrok" / "public-state.db")
-        )
+            configured = (
+                path
+                or os.environ.get("UNIGROK_STATE_PATH")
+                or (
+                    Path(os.environ["UNIGROK_STATE_DIR"]) / default_dir_db
+                    if os.environ.get("UNIGROK_STATE_DIR")
+                    else None
+                )
+                or (Path.home() / ".local" / "share" / "unigrok" / "public-state.db")
+            )
         self.path = Path(configured).expanduser()
         self.cabinet_root = self.path.parent / f"{self.path.stem}-cabinet"
         self._initialized = False
@@ -301,11 +327,35 @@ class PublicStateStore:
         self._write_lock = asyncio.Lock()
         self._cabinet_has_fts = False
 
+    def _fuse_safe_sqlite(self) -> bool:
+        return (
+            self.partition in {"tenants", "ops"}
+            or os.environ.get("UNIGROK_RUNTIME", "").strip().lower() == "cloudrun"
+            or bool(os.environ.get("UNIGROK_DURABLE_DIR", "").strip())
+        )
+
+    def _effective_partition(self) -> str | None:
+        if self.partition in {"tenants", "ops"}:
+            return self.partition
+        if os.environ.get("UNIGROK_RUNTIME", "").strip().lower() == "cloudrun":
+            return "tenants"
+        return None
+
+    def _enforce_write_partition(self, session: str) -> None:
+        role = self._effective_partition()
+        low = session.lower()
+        if role == "tenants" and low.startswith(("ops-", "ide-")):
+            raise ValueError("ops-/ide- sessions are forbidden in the tenant database")
+        if role == "ops" and low.startswith("tenant-"):
+            raise ValueError("tenant-* sessions are forbidden in the ops database")
+
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=30000")
+        if self._fuse_safe_sqlite():
+            connection.execute("PRAGMA synchronous=FULL")
         return connection
 
     @staticmethod
@@ -369,8 +419,12 @@ class PublicStateStore:
     def _initialize_sync(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
+            if self._fuse_safe_sqlite():
+                connection.execute("PRAGMA journal_mode=DELETE")
+                connection.execute("PRAGMA synchronous=FULL")
+            else:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=NORMAL")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -951,9 +1005,11 @@ class PublicStateStore:
         plane: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> int:
+        normalized = normalize_session(session)
+        self._enforce_write_partition(normalized)
         count, _ = await self._write(
             self._append_turn_sync,
-            normalize_session(session),
+            normalized,
             user_text,
             assistant_text,
             model,
@@ -977,9 +1033,11 @@ class PublicStateStore:
         key = str(commit_key or "").strip()
         if not key:
             raise ValueError("commit_key is required")
+        normalized = normalize_session(session)
+        self._enforce_write_partition(normalized)
         count, inserted = await self._write(
             self._append_turn_sync,
-            normalize_session(session),
+            normalized,
             user_text,
             assistant_text,
             model,
@@ -1047,9 +1105,11 @@ class PublicStateStore:
     async def save_context_pack(
         self, session: str, pack: dict[str, Any], *, version: int = 1
     ) -> None:
+        normalized = normalize_session(session)
+        self._enforce_write_partition(normalized)
         await self._write(
             self._save_context_pack_sync,
-            normalize_session(session),
+            normalized,
             pack,
             int(version),
         )
