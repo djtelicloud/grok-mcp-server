@@ -5949,9 +5949,8 @@ async def agent(
             f"--- caller ---\n{taken['text']}\n--- end caller ---",
             "task",
         )
-        # Caller fields stay text. They do not select effort or organ.
-        level = None
-        depth = "auto"
+        # Prompt text is not a setting. depth and level stay the arguments
+        # the organ tools passed in.
         job_id = uuid.uuid4().hex
         acceptance_text = _optional_text(acceptance, "acceptance", 20_000) or prompt
 
