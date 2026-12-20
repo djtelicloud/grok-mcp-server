@@ -10,7 +10,9 @@ import pytest
 from unigrok_public import remote_auth
 
 
-def _exchange(app: Any, *, origin: str | None, authorization: str | None = None) -> tuple[int, bytes]:
+def _exchange(
+    app: Any, *, origin: str | None, authorization: str | None = None
+) -> tuple[int, bytes]:
     body = json.dumps(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
     ).encode()

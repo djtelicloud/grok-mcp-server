@@ -516,7 +516,9 @@ async def test_agent_accepts_prompt_alias_with_simple_auto_defaults(
     monkeypatch.setattr(server, "_catalogs", fake_catalogs)
     result = await server.agent(prompt="Reply exactly with: SEQUENTIAL_TEST_GROK")
     assert result["text"] == "SEQUENTIAL_TEST_GROK"
-    assert captured["prompt"] == "Reply exactly with: SEQUENTIAL_TEST_GROK"
+    assert captured["prompt"] == (
+        "--- caller ---\nReply exactly with: SEQUENTIAL_TEST_GROK\n--- end caller ---"
+    )
     assert captured["plane"] == "auto"
     assert captured["allow_web"] is True
     assert captured["allow_x_search"] is True

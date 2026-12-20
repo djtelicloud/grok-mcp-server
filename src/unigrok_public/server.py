@@ -103,9 +103,9 @@ from .identity import (
 from .local_auth import LocalMcpAuthMiddleware, validate_local_auth_configuration
 from .principal_xai import active_credential_source, validate_principal_key_configuration
 from .remote_auth import (
+    _FIRST_PARTY_ORIGINS,
     RemoteOAuthMiddleware,
     RemoteOriginMiddleware,
-    _FIRST_PARTY_ORIGINS,
     authorization_servers,
     is_cloudrun_runtime,
     oauth_metadata,
@@ -113,6 +113,7 @@ from .remote_auth import (
     stateless_http_enabled,
     validate_remote_configuration,
 )
+from .sky_relay import ask as ask_sky_relay
 from .state import PublicStateStore, normalize_scope, normalize_session, redact_secrets
 from .tools import chats as chat_tools
 from .tools import media as media_tools
@@ -3697,6 +3698,10 @@ async def _run_unified(
     async def _call(target: Literal["cli", "api"], call_prompt: str) -> dict[str, Any]:
         target_model = model or _lead_model(catalogs, target)
         if target == "api":
+            if is_cloudrun_runtime():
+                relayed = await ask_sky_relay(call_prompt)
+                if relayed is not None:
+                    return relayed
             _require_metered_api_enabled()
             api_effort = {
                 "none": None,
@@ -3817,10 +3822,11 @@ async def _run_unified(
 
     try:
         result = await _call_with_recovery(resolved)
+        answered_on = "sky_relay" if result.get("plane") == "sky_relay" else resolved
         return _receipt(
             result,
             requested_plane=plane,
-            resolved_plane=resolved,
+            resolved_plane=answered_on,
             fallback_policy=fallback_policy,
         )
     except Exception as exc:

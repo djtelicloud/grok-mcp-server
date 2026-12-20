@@ -28,7 +28,8 @@ deny_patterns=(
   '^tools($|/)'                  # private experimental and training suites
   '(^|/)forge-console($|/)'      # private launch tooling
   '^docs/(AUTONOMY_INTEL|DEOVERFIT|OFFLINE_FREE_VARIANT|PUBLIC_STRANGER_SURFACE|SLEEP_PLANE|WASM_DOGFOOD)\.md$'
-  '^docs/(design/ui-data-pipeline|github-copilot-mcp|onboarding-extraction|remote-mcp-deployment|team-readiness)\.md$'
+  # github-copilot-mcp.md is the published Copilot guide, so it is not in this list.
+  '^docs/(design/ui-data-pipeline|onboarding-extraction|remote-mcp-deployment|team-readiness)\.md$'
   '^scripts/(bench_slim_preprompt|bench_stable_vs_slim|benchmark_deep|dogfood_optimize|parallel_probe|persona_bench|smoke_team_harness|soak_nokey|triage_optimize)\.py$'
   '^scripts/(check_runtime_parity|seed_dev_telemetry)\.py$'
   '^assets/(control-center-live|logo|og-banner)\.(png|svg)$'

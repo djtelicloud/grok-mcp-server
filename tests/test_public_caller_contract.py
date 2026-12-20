@@ -5,9 +5,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
-from unigrok_public import server, xai_api
+from unigrok_public import server, sky_relay, xai_api
 from unigrok_public.caller_contract import (
     cli_failure_next,
     intake_caller_prompt,
@@ -128,3 +129,134 @@ async def test_one_cli_runtime_failure_retries_cli_before_api(
     assert api_calls == 0
     assert result["resolved_plane"] == "cli"
     assert result["fallback_reason"] == "cli_retry"
+
+
+class _RelayHttp:
+    """Stand-in for the Sky HTTP client. Records posts and never dials."""
+
+    posts: list[dict[str, Any]] = []
+    fail = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        del args
+        self.timeout = kwargs.get("timeout")
+
+    async def __aenter__(self) -> _RelayHttp:
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        del args
+        return False
+
+    async def post(self, url: str, json: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        _RelayHttp.posts.append({"url": url, "json": json, "timeout": self.timeout, **kwargs})
+        if _RelayHttp.fail:
+            raise httpx.ConnectError("sky relay unreachable")
+        return _RelayBody(
+            {
+                "text": "The Sky relay finished this hosted task with a complete answer.",
+            }
+        )
+
+
+class _RelayBody:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, Any]:
+        return self._payload
+
+
+@pytest.mark.asyncio
+async def test_hosted_sky_relay_is_asked_before_metered_xai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real hosted path. Only the relay HTTP client and the xAI call are stubbed."""
+    api_calls = 0
+    monkeypatch.setenv("UNIGROK_RUNTIME", "cloudrun")
+    monkeypatch.setenv("UNIGROK_PUBLIC_MCP_URL", "https://mcp.example.test/mcp")
+    monkeypatch.delenv("UNIGROK_CALLER_BUDGETS", raising=False)
+    monkeypatch.setattr(server, "DIRECT_TALK_ACTIVE", False)
+    monkeypatch.setattr(server, "METERED_API_ENABLED", True)
+    monkeypatch.setattr(server, "LOCAL_RUNTIME_URL", "")
+    monkeypatch.setattr(server, "_CIRCUIT_BREAKERS", {})
+    monkeypatch.setattr(server, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(server, "_CATALOG_INFLIGHT", {})
+
+    async def fake_probe(*, refresh: bool = False) -> dict[str, Any]:
+        del refresh
+        return {
+            "ready": True,
+            "configured": True,
+            "authenticated": True,
+            "models": [{"id": "grok-4.7"}],
+            "language_models": [{"id": "grok-4.7"}],
+            "image_models": [],
+            "default_model": "grok-4.7",
+        }
+
+    async def fake_api_chat(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal api_calls
+        del args, kwargs
+        api_calls += 1
+        return {
+            "text": "The metered API finished this hosted task with a complete answer.",
+            "model": "grok-4.7",
+            "stop_reason": "stop",
+            "plane": "xai_api_key",
+            "billing_class": "metered_api",
+            "cost_usd": 0.001,
+        }
+
+    monkeypatch.setattr(xai_api, "probe_models", fake_probe)
+    monkeypatch.setattr(xai_api, "chat", fake_api_chat)
+    monkeypatch.setattr(sky_relay.httpx, "AsyncClient", _RelayHttp)
+
+    async def hosted(prompt: str) -> dict[str, Any]:
+        return await server._run_unified(
+            prompt,
+            model=None,
+            effort=None,
+            plane="api",
+            fallback_policy="same_plane",
+            agentic=False,
+            max_turns=1,
+            allow_web=False,
+            allow_x_search=False,
+            allow_code=False,
+        )
+
+    _RelayHttp.posts = []
+    _RelayHttp.fail = False
+    api_calls = 0
+    monkeypatch.setenv("UNIGROK_RELAY_URL", "https://sky.example.test/mcp")
+    answered = await hosted("answer from the relay")
+    assert api_calls == 0
+    assert len(_RelayHttp.posts) == 1
+    assert _RelayHttp.posts[0]["timeout"] == 4.0
+    assert answered["text"].startswith("The Sky relay finished")
+    assert answered["resolved_plane"] == "sky_relay"
+    assert answered["billing_class"] == "relay"
+
+    _RelayHttp.posts = []
+    _RelayHttp.fail = True
+    api_calls = 0
+    monkeypatch.setattr(server, "_CATALOG_CACHE", {})
+    fell_through = await hosted("relay is down")
+    assert len(_RelayHttp.posts) == 1
+    assert api_calls == 1
+    assert fell_through["resolved_plane"] == "api"
+    assert fell_through["billing_class"] == "metered_api"
+
+    _RelayHttp.posts = []
+    _RelayHttp.fail = False
+    api_calls = 0
+    monkeypatch.delenv("UNIGROK_RELAY_URL", raising=False)
+    monkeypatch.setattr(server, "_CATALOG_CACHE", {})
+    unset = await hosted("no relay configured")
+    assert _RelayHttp.posts == []
+    assert api_calls == 1
+    assert unset["resolved_plane"] == "api"

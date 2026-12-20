@@ -271,8 +271,12 @@ async def test_continue_restores_original_task_not_acceptance(
     # Finish first quantum (thin answer → needs_continuation).
     await server.agent_result(first["job_id"], wait_seconds=5)
     second = await server.agent(continue_token=first["continue_token"])
-    # Either continue (still working) or complete; prompt must be original task.
-    assert captured.get("prompt") == "Ship the service carefully"
+    # Either continue (still working) or complete. The original task stays
+    # inside the caller fence, and the acceptance text does not replace it.
+    assert captured.get("prompt") == (
+        "--- caller ---\nShip the service carefully\n--- end caller ---"
+    )
+    assert "checklist of deploy steps" not in str(captured.get("prompt"))
     assert "critical path" in str(captured.get("workspace_context") or "")
     assert captured.get("allow_web") is True
     assert captured.get("use_session_history") is False

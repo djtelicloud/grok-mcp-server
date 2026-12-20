@@ -28,6 +28,7 @@ _LOCAL_SETTINGS = {
         "http://[::1]:*",
     ],
 }
+_FIRST_PARTY = sorted(remote_auth._FIRST_PARTY_ORIGINS)
 
 
 def _transport_app() -> object:
@@ -97,6 +98,7 @@ def test_cloudrun_transport_adds_only_the_configured_public_authority(
             *_LOCAL_SETTINGS["allowed_origins"],
             "https://mcp.example.test",
             "https://mcp.example.test:443",
+            *_FIRST_PARTY,
         ],
     }
 
@@ -118,6 +120,7 @@ def test_cloudrun_transport_preserves_a_configured_nondefault_port(
     assert settings["allowed_origins"] == [
         *_LOCAL_SETTINGS["allowed_origins"],
         "https://mcp.example.test:8443",
+        *_FIRST_PARTY,
     ]
 
 
@@ -127,7 +130,12 @@ def test_cloudrun_transport_fails_closed_for_an_internal_public_resource(
     monkeypatch.setenv("UNIGROK_RUNTIME", "cloudrun")
     monkeypatch.setenv("UNIGROK_PUBLIC_MCP_URL", "https://mcp.internal/mcp")
 
-    assert server._transport_security_settings().model_dump() == _LOCAL_SETTINGS
+    settings = server._transport_security_settings().model_dump()
+    assert settings["allowed_hosts"] == _LOCAL_SETTINGS["allowed_hosts"]
+    assert settings["allowed_origins"] == [
+        *_LOCAL_SETTINGS["allowed_origins"],
+        *_FIRST_PARTY,
+    ]
 
 
 def test_cloudrun_transport_accepts_configured_authority_and_rejects_others(
