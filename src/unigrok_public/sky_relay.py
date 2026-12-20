@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 _URL_ENV = "UNIGROK_RELAY_URL"
-_TIMEOUT_SECONDS = 4.0
+_CONNECT_TIMEOUT_SECONDS = 3.0
+_READ_TIMEOUT_SECONDS = 25.0
+_DEADLINE_SECONDS = 40.0
 _MAX_TEXT = 100_000
 
 
@@ -73,33 +77,44 @@ def _joined_text(payload: Any) -> str | None:
     return None
 
 
-async def ask(prompt: str) -> dict[str, Any] | None:
-    """One short Sky call. Unset, timeout, or an empty body means no answer."""
-    url = relay_url()
-    task = str(prompt or "").strip()
-    if url is None or not task:
+def _payload_from_response(response: httpx.Response) -> Any:
+    raw = response.text or ""
+    content_type = response.headers.get("content-type", "")
+    if "text/event-stream" in content_type:
+        data_lines = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
+        if not data_lines:
+            return None
+        return json.loads(data_lines[-1])
+    if not raw.strip():
         return None
-    headers = {"accept": "application/json"}
-    body = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": "agent", "arguments": {"task": task}},
-    }
-    try:
-        async with httpx.AsyncClient(
-            timeout=_TIMEOUT_SECONDS,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            response = await client.post(url, json=body, headers=headers)
-            response.raise_for_status()
-            payload = response.json()
-    except (httpx.HTTPError, ValueError, TypeError, OSError):
-        return None
+    return json.loads(raw)
+
+
+def _interpret(payload: Any) -> tuple[str | None, str | None]:
+    """Return a finished answer, or a job id when Sky is still working."""
     text = _joined_text(payload)
     if not text:
-        return None
+        return None, None
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError:
+        return text, None
+    if not isinstance(body, dict):
+        return text, None
+    status = str(body.get("status") or "")
+    if status in {"continue", "pending"} and body.get("job_id"):
+        return None, str(body["job_id"])
+    if status in {"error", "failed"}:
+        return None, None
+    if status == "complete":
+        done = body.get("text")
+        if isinstance(done, str) and done.strip():
+            return done.strip()[:_MAX_TEXT], None
+        return None, None
+    return text, None
+
+
+def _answer(text: str) -> dict[str, Any]:
     return {
         "text": text,
         "model": None,
@@ -108,3 +123,96 @@ async def ask(prompt: str) -> dict[str, Any] | None:
         "billing_class": "relay",
         "cost_usd": 0.0,
     }
+
+
+async def _post(
+    client: httpx.AsyncClient,
+    url: str,
+    body: dict[str, Any],
+    session_id: str | None,
+) -> httpx.Response:
+    headers = {"accept": "application/json, text/event-stream"}
+    if session_id:
+        headers["mcp-session-id"] = session_id
+    response = await client.post(url, json=body, headers=headers)
+    response.raise_for_status()
+    return response
+
+
+async def ask(prompt: str) -> dict[str, Any] | None:
+    """Open a Sky session, take a finished answer, or leave the call for xAI."""
+    url = relay_url()
+    task = str(prompt or "").strip()
+    if url is None or not task:
+        return None
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    timeout = httpx.Timeout(_READ_TIMEOUT_SECONDS, connect=_CONNECT_TIMEOUT_SECONDS)
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            opened = await _post(
+                client,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "unigrok-relay", "version": "1"},
+                    },
+                },
+                None,
+            )
+            session_id = opened.headers.get("mcp-session-id")
+            if not session_id:
+                return None
+            await _post(
+                client,
+                url,
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                session_id,
+            )
+            call_id = 2
+            payload = _payload_from_response(
+                await _post(
+                    client,
+                    url,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": call_id,
+                        "method": "tools/call",
+                        "params": {"name": "agent", "arguments": {"prompt": task}},
+                    },
+                    session_id,
+                )
+            )
+            text, job_id = _interpret(payload)
+            while job_id and time.monotonic() < deadline:
+                call_id += 1
+                payload = _payload_from_response(
+                    await _post(
+                        client,
+                        url,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "agent_result",
+                                "arguments": {"job_id": job_id, "wait_seconds": 8},
+                            },
+                        },
+                        session_id,
+                    )
+                )
+                text, job_id = _interpret(payload)
+    except (httpx.HTTPError, ValueError, TypeError, OSError, json.JSONDecodeError):
+        return None
+    if not text:
+        return None
+    return _answer(text)

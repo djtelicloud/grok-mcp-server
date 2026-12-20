@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -149,25 +150,72 @@ class _RelayHttp:
         return False
 
     async def post(self, url: str, json: dict[str, Any] | None = None, **kwargs: Any) -> Any:
-        _RelayHttp.posts.append({"url": url, "json": json, "timeout": self.timeout, **kwargs})
+        message = json or {}
+        _RelayHttp.posts.append(
+            {"url": url, "json": message, "timeout": self.timeout, **kwargs}
+        )
         if _RelayHttp.fail:
             raise httpx.ConnectError("sky relay unreachable")
-        return _RelayBody(
-            {
-                "text": "The Sky relay finished this hosted task with a complete answer.",
-            }
-        )
+        method = message.get("method")
+        if method == "initialize":
+            return _RelayBody({}, headers={"mcp-session-id": "session-1"})
+        if method == "notifications/initialized":
+            return _RelayBody({}, status_code=202)
+        name = (message.get("params") or {}).get("name")
+        if name == "agent":
+            envelope = json_module.dumps(
+                {"status": "continue", "job_id": "job-1", "text": ""}
+            )
+            return _RelayBody(_tool_result(envelope), sse=True)
+        if name == "agent_result":
+            return _RelayBody(
+                _tool_result(
+                    "The Sky relay finished this hosted task with a complete answer."
+                ),
+                sse=True,
+            )
+        raise AssertionError(f"unexpected relay call {method} {name}")
+
+
+def _tool_result(text: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {"content": [{"type": "text", "text": text}], "isError": False},
+    }
+
+
+json_module = json
 
 
 class _RelayBody:
-    def __init__(self, payload: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        *,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        sse: bool = False,
+    ) -> None:
         self._payload = payload
+        self.status_code = status_code
+        self.headers = {"content-type": "text/event-stream" if sse else "application/json"}
+        if headers:
+            self.headers.update(headers)
+        self._sse = sse
 
     def raise_for_status(self) -> None:
         return None
 
     def json(self) -> dict[str, Any]:
         return self._payload
+
+    @property
+    def text(self) -> str:
+        encoded = json.dumps(self._payload)
+        if self._sse:
+            return f"event: message\ndata: {encoded}\n"
+        return encoded
 
 
 @pytest.mark.asyncio
@@ -235,8 +283,13 @@ async def test_hosted_sky_relay_is_asked_before_metered_xai(
     monkeypatch.setenv("UNIGROK_RELAY_URL", "https://sky.example.test/mcp")
     answered = await hosted("answer from the relay")
     assert api_calls == 0
-    assert len(_RelayHttp.posts) == 1
-    assert _RelayHttp.posts[0]["timeout"] == 4.0
+    names = [
+        (post["json"].get("params") or {}).get("name")
+        for post in _RelayHttp.posts
+        if post["json"].get("method") == "tools/call"
+    ]
+    assert names == ["agent", "agent_result"]
+    assert _RelayHttp.posts[0]["timeout"].connect == 3.0
     assert answered["text"].startswith("The Sky relay finished")
     assert answered["resolved_plane"] == "sky_relay"
     assert answered["billing_class"] == "relay"
@@ -246,7 +299,7 @@ async def test_hosted_sky_relay_is_asked_before_metered_xai(
     api_calls = 0
     monkeypatch.setattr(server, "_CATALOG_CACHE", {})
     fell_through = await hosted("relay is down")
-    assert len(_RelayHttp.posts) == 1
+    assert _RelayHttp.posts
     assert api_calls == 1
     assert fell_through["resolved_plane"] == "api"
     assert fell_through["billing_class"] == "metered_api"

@@ -7,3 +7,5 @@ docs
 **/*.pyc
 **/.DS_Store
 client_secret_*.json
+.env
+.env.*
