@@ -244,9 +244,38 @@ def _is_timeout(exc: BaseException) -> bool:
     return False
 
 
+_API_SPEND_REFUSED_MARKERS = (
+    "usage billing limit",
+    "billing limit was reached",
+    "prepaid balance",
+    "usage credit",
+    "overage",
+)
+
+
+def text_is_api_spend_refused(text: str) -> bool:
+    """True when xAI refused because prepaid is empty or a billing limit was hit.
+
+    This is a hard stop. It is not a CLI subscription 402, and it must never be
+    retried into usage-credit overage.
+    """
+    low = text.lower()
+    if any(marker in low for marker in _API_SPEND_REFUSED_MARKERS):
+        return True
+    if "permission_denied" in low and (
+        "billing" in low or "prepaid" in low or "balance" in low
+    ):
+        return True
+    return False
+
+
+def api_spend_refused(exc: BaseException) -> bool:
+    return text_is_api_spend_refused(str(exc))
+
+
 def _is_retryable(exc: BaseException) -> bool:
     # Never retry timeouts — they are deadline/policy failures, not blips.
-    if _is_timeout(exc):
+    if _is_timeout(exc) or api_spend_refused(exc):
         return False
     # OSError covers ConnectionError/BrokenPipe/Reset, ssl.SSLError, and
     # ECONNRESET/ECONNREFUSED/ETIMEDOUT/EPIPE (but not TimeoutError — excluded above).
@@ -431,12 +460,33 @@ async def probe_models(*, refresh: bool = False) -> dict[str, Any]:
             catalogs = await _blocking_read(_call, deadline_seconds=deadline)
         except Exception as exc:
             logger.warning("xAI model discovery failed (%s)", type(exc).__name__)
+            cached = _PROBE_MODELS_CACHE.get(cache_key)
+            if cached is not None:
+                stale = dict(cached[1])
+                stale["catalog_stale"] = True
+                stale["degraded"] = True
+                stale["reason"] = "model discovery failed"
+                return stale
+            if DEFAULT_API_MODEL:
+                entry = {"id": DEFAULT_API_MODEL}
+                return {
+                    "ready": True,
+                    "configured": True,
+                    "authenticated": False,
+                    "degraded": True,
+                    "catalog_stale": True,
+                    "models": [entry],
+                    "language_models": [entry],
+                    "image_models": [],
+                    "default_model": DEFAULT_API_MODEL,
+                    "reason": "model discovery failed; using configured default",
+                }
             return {
                 "ready": False,
                 "configured": True,
                 "authenticated": False,
                 "models": [],
-                "default_model": DEFAULT_API_MODEL,
+                "default_model": None,
                 "reason": "model discovery failed",
             }
         models = catalogs["language_models"]
@@ -529,9 +579,14 @@ def _select_default_api_model(
 
 async def resolve_model(requested: str | None) -> str:
     status = await probe_models()
-    if not status["ready"]:
+    ids = [entry["id"] for entry in status.get("models") or [] if entry.get("id")]
+    if not status.get("ready"):
+        # A discovery blip must not cancel the one prepaid attempt. The caller
+        # already chose a language id (usually the CLI lead). Billing refusal
+        # still stops the plane; this only lets that single call leave.
+        if requested and api_key_configured():
+            return requested
         raise RuntimeError("The xAI API plane is not ready")
-    ids = [entry["id"] for entry in status["models"]]
     if requested:
         if requested not in ids:
             raise ValueError(f"model '{requested}' is not available on the xAI API plane")
@@ -598,6 +653,8 @@ async def chat(
                 conversation.append(user(prompt))
                 return conversation.sample()
             except Exception as exc:
+                if api_spend_refused(exc):
+                    raise
                 if "reasoning_effort" in params and "reasoningeffort" in str(exc).lower():
                     params.pop("reasoning_effort", None)
                     conversation = client.chat.create(**params)

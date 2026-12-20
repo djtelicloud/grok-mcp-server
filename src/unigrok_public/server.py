@@ -56,6 +56,7 @@ from .caller_budget import (
     settle_local_budget_error,
     validate_caller_budget_configuration,
 )
+from .caller_contract import cli_failure_next, intake_caller_prompt
 from .caller_knobs import apply_to_instructions, collect_caller_suggestions
 from .context_pack import (
     ContextPack,
@@ -104,6 +105,7 @@ from .principal_xai import active_credential_source, validate_principal_key_conf
 from .remote_auth import (
     RemoteOAuthMiddleware,
     RemoteOriginMiddleware,
+    _FIRST_PARTY_ORIGINS,
     authorization_servers,
     is_cloudrun_runtime,
     oauth_metadata,
@@ -812,27 +814,64 @@ def _breaker_trip_immediate(
     state["generation"] = int(state.get("generation") or 0) + 1
 
 
+def _failure_surface_texts(exc: Exception) -> list[str]:
+    """Exception text plus ACP stderr. Billing failures often live only in the worker tail."""
+    original = _original_exception(exc)
+    texts: list[str] = []
+    for candidate in (exc, original):
+        texts.append(str(candidate or ""))
+        texts.append(str(getattr(candidate, "stderr_tail", "") or ""))
+    with contextlib.suppress(Exception):
+        last_tail = str(getattr(BUILD_ACP, "_last_stderr_tail", "") or "")
+        if last_tail:
+            texts.append(last_tail)
+        workers = getattr(BUILD_ACP, "_workers", None) or {}
+        for worker in tuple(workers.values()):
+            tail = str(getattr(worker, "_stderr_tail", "") or "")
+            if tail:
+                texts.append(tail)
+    return texts
+
+
+_PAYMENT_REQUIRED_MARKERS = (
+    "payment required",
+    "usage balance exhausted",
+    "usage balance",
+    "billing exhausted",
+    "insufficient quota",
+    "insufficient_quota",
+)
+
+
+def _payment_required(exc: Exception) -> bool:
+    """True when the Grok Build subscription itself is dead (HTTP 402).
+
+    That error failovers to the prepaid xAI API. It is not an invitation to
+    keep calling a plane whose billing limit or prepaid balance already refused.
+    """
+    for text in _failure_surface_texts(exc):
+        low = text.lower()
+        if re.search(r"\b402\b", low):
+            return True
+        if any(marker in low for marker in _PAYMENT_REQUIRED_MARKERS):
+            return True
+    return False
+
+
+def _api_spend_refused(exc: Exception) -> bool:
+    """API prepaid balance or billing limit refused the call. Do not retry or overage."""
+    if any(xai_api.text_is_api_spend_refused(text) for text in _failure_surface_texts(exc)):
+        return True
+    return xai_api.api_spend_refused(exc)
+
+
 def _cli_upgrade_required_in_workers(exc: Exception) -> bool:
     """Detect HTTP 426 / outdated Grok CLI binary in exception text or ACP worker stderr."""
     markers = ("426", "upgrade required", "is outdated", "please update to version")
-    original = _original_exception(exc)
-    for candidate in (exc, original):
-        for text in (
-            str(candidate or ""),
-            str(getattr(candidate, "stderr_tail", "") or ""),
-        ):
-            if any(marker in text.lower() for marker in markers):
-                return True
-    with contextlib.suppress(Exception):
-        last_tail = str(getattr(BUILD_ACP, "_last_stderr_tail", "") or "").lower()
-        if any(marker in last_tail for marker in markers):
-            return True
-        workers = getattr(BUILD_ACP, "_workers", None) or {}
-        for worker in tuple(workers.values()):
-            tail = str(getattr(worker, "_stderr_tail", "") or "").lower()
-            if any(marker in tail for marker in markers):
-                return True
-    return False
+    return any(
+        any(marker in text.lower() for marker in markers)
+        for text in _failure_surface_texts(exc)
+    )
 
 
 def _breaker_snapshot() -> dict[str, Any]:
@@ -881,7 +920,13 @@ async def _guarded_provider_call(
         _breaker_abandon_probe(admission)
         raise
     except Exception as exc:
-        _breaker_failure(admission)
+        # A billing-limit or empty-prepaid refusal is terminal for this plane.
+        # One attempt already happened. Do not treat it as a blip and do not
+        # spend again into usage-credit overage.
+        if _api_spend_refused(exc) or (plane == "api" and _payment_required(exc)):
+            _breaker_trip_immediate(plane, model, cooldown_seconds=300.0)
+        else:
+            _breaker_failure(admission)
         await settle_local_budget_error(STATE, reservation, exc)
         raise
     _breaker_success(admission)
@@ -1990,6 +2035,7 @@ def _transport_security_settings() -> TransportSecuritySettings:
                     authority = f"{authority_host}:{port}"
                     allowed_hosts.append(authority)
                     allowed_origins.append(f"https://{authority}")
+        allowed_origins.extend(sorted(_FIRST_PARTY_ORIGINS))
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=allowed_hosts,
@@ -2269,6 +2315,10 @@ async def _catalogs(*, refresh: bool = False) -> dict[str, Any]:
             xai_api.probe_models(refresh=True) if refresh else xai_api.probe_models()
         )
         cli, api, local = await asyncio.gather(_probe_cli(), api_coro, _probe_local())
+        api = _heal_api_catalog(
+            api if isinstance(api, dict) else {},
+            cli if isinstance(cli, dict) else {},
+        )
         fetched_at = time.monotonic()
         result = {
             "cli": cli,
@@ -2297,6 +2347,60 @@ async def _catalogs(*, refresh: bool = False) -> dict[str, Any]:
                     else None
                 )
             )
+
+
+def _language_model_id(model_id: object) -> str | None:
+    """A Grok language id the API can be asked for. Build-only and embed ids are not."""
+    text = str(model_id or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    if low.startswith("grok-build") or "embed" in low:
+        return None
+    if not low.startswith("grok-"):
+        return None
+    return text
+
+
+def _heal_api_catalog(api: dict[str, Any], cli: dict[str, Any]) -> dict[str, Any]:
+    """Keep a configured API plane callable when live model discovery fails.
+
+    A discovery blip used to set ready=false and swallow the CLI→API hop, even
+    though the key was present and grok-4.7 was already the CLI lead. Last-good
+    probe catalogs are applied before this. Here we borrow the CLI language lead
+    so failover still has one model id to call.
+    """
+    if not api.get("configured"):
+        return api
+    models = api.get("models") or []
+    has_id = any(
+        (isinstance(item, dict) and item.get("id")) or (isinstance(item, str) and item)
+        for item in models
+    )
+    if api.get("ready") and has_id:
+        return api
+    lead = _language_model_id(api.get("default_model"))
+    if lead is None:
+        lead = _language_model_id((cli or {}).get("default_model"))
+    if lead is None:
+        for candidate in (cli or {}).get("models") or []:
+            lead = _language_model_id(candidate)
+            if lead:
+                break
+    if lead is None:
+        return api
+    healed = dict(api)
+    entry = {"id": lead}
+    healed["models"] = [entry]
+    healed["language_models"] = [entry]
+    healed.setdefault("image_models", [])
+    healed["default_model"] = lead
+    healed["ready"] = True
+    healed["degraded"] = True
+    healed["catalog_stale"] = True
+    reason = str(api.get("reason") or "model discovery failed")
+    healed["reason"] = f"{reason}; using known model {lead}"
+    return healed
 
 
 def _api_ids(catalogs: dict[str, Any]) -> list[str]:
@@ -2645,6 +2749,14 @@ def _live_self_description(catalogs: dict[str, Any]) -> dict[str, Any]:
         "surfaces": surfaces,
         "workspace_attached": False,
         "workspace_context": "explicit_bounded_redacted_courier_only",
+        "premium_available": [
+            name
+            for name, present in (
+                ("grok_build", cli_ready and not cloud_mode),
+                ("xai", api_configured),
+            )
+            if present
+        ],
         "tools": _runtime_public_tools(),
         "bootstrap": {
             "status": "OK" if can_chat else "BLOCKED",
@@ -3417,8 +3529,12 @@ def _classify_fallback_reason(
     """Return a stable, non-sensitive benchmark category for a cross-plane recovery."""
     original = _original_exception(exc)
     message = str(exc).lower()
+    if _api_spend_refused(exc):
+        return "api_spend_refused"
     if source == "cli" and _cli_upgrade_required_in_workers(exc):
         return "cli_upgrade_required"
+    if _payment_required(exc):
+        return source + "_payment_required"
     if is_caller_budget_error(original) or is_caller_budget_error(exc):
         return source + "_budget_exceeded"
     if "capability unavailable" in message:
@@ -3636,7 +3752,7 @@ async def _run_unified(
             _breaker_abandon_probe(admission)
             raise
         except Exception as call_exc:
-            if _cli_upgrade_required_in_workers(call_exc):
+            if _cli_upgrade_required_in_workers(call_exc) or _payment_required(call_exc):
                 _breaker_trip_immediate("cli", target_model, cooldown_seconds=300.0)
             else:
                 _breaker_failure(admission)
@@ -3718,6 +3834,21 @@ async def _run_unified(
         if fallback_policy != "cross_plane" and not allow_local_fallback:
             raise
         swap_reason = _classify_fallback_reason(resolved, exc)
+        if resolved == "cli" and cli_failure_next(swap_reason) == "retry_cli":
+            try:
+                result = await _call_with_recovery("cli")
+            except Exception as retry_exc:
+                exc = retry_exc
+                swap_reason = _classify_fallback_reason(resolved, retry_exc)
+            else:
+                return _receipt(
+                    result,
+                    requested_plane=plane,
+                    resolved_plane="cli",
+                    fallback_policy=fallback_policy,
+                    fallback_from="cli",
+                    fallback_reason="cli_retry",
+                )
         alternate = await _alternate_plane(resolved, model, requires_api=requires_api)
         if alternate is None:
             raise
@@ -3763,6 +3894,12 @@ async def _run_unified(
         try:
             result = await _call_with_recovery(alternate)
         except Exception as alternate_exc:
+            # API billing limit / empty prepaid: the CLI hop already happened.
+            # Stop. Do not pick another paid model and do not spend into overage.
+            if _api_spend_refused(alternate_exc) or (
+                alternate == "api" and _payment_required(alternate_exc)
+            ):
+                raise alternate_exc
             prior_attempts = _exception_usage_attempts(exc)
             if prior_attempts:
                 raise _with_incurred_usage(alternate_exc, prior_attempts) from alternate_exc
@@ -5807,7 +5944,14 @@ async def agent(
                     await STATE.release_autonomy_claim(job_id, claim_lease)
                 claim_lease = None
     else:
-        prompt = _validated_prompt(task if task is not None else prompt, "task")
+        taken = intake_caller_prompt(task if task is not None else prompt)
+        prompt = _validated_prompt(
+            f"--- caller ---\n{taken['text']}\n--- end caller ---",
+            "task",
+        )
+        # Caller fields stay text. They do not select effort or organ.
+        level = None
+        depth = "auto"
         job_id = uuid.uuid4().hex
         acceptance_text = _optional_text(acceptance, "acceptance", 20_000) or prompt
 

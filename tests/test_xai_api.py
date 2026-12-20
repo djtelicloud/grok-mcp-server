@@ -106,6 +106,51 @@ def fake_client(monkeypatch: pytest.MonkeyPatch) -> FakeClient:
 
 
 @pytest.mark.asyncio
+async def test_probe_discovery_failure_reuses_last_good_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later list failure must not erase a catalog that already proved the key."""
+    xai_api.reset_probe_models_cache()
+    calls = {"n": 0}
+
+    class FlakyClient:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+        @property
+        def models(self):
+            def list_language_models():
+                calls["n"] += 1
+                if calls["n"] > 1:
+                    raise RuntimeError("discovery down")
+                return [SimpleNamespace(name="grok-4.7", max_prompt_length=500_000)]
+
+            return SimpleNamespace(
+                list_language_models=list_language_models,
+                list_image_generation_models=lambda: [],
+            )
+
+    monkeypatch.setenv("XAI_API_KEY", "test-only")
+    monkeypatch.setattr(xai_api, "_client", lambda **_: FlakyClient())
+    monkeypatch.delenv("UNIGROK_API_MODEL", raising=False)
+
+    first = await xai_api.probe_models()
+    assert first["ready"] is True
+    assert first["default_model"] == "grok-4.7"
+
+    second = await xai_api.probe_models(refresh=True)
+    assert second["ready"] is True
+    assert second["catalog_stale"] is True
+    assert second["degraded"] is True
+    assert second["default_model"] == "grok-4.7"
+    assert second["reason"] == "model discovery failed"
+    assert calls["n"] == 2
+
+
+@pytest.mark.asyncio
 async def test_probe_discovers_language_and_image_catalogs(fake_client: FakeClient) -> None:
     status = await xai_api.probe_models()
     assert [item["id"] for item in status["language_models"]] == [

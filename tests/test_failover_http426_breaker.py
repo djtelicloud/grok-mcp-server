@@ -294,3 +294,330 @@ async def test_http_426_immediately_trips_cli_breaker_300s_and_routes_to_healthy
     assert api_calls == 2
     assert second["resolved_plane"] == "api"
     assert second["fallback_occurred"] is False
+
+
+def test_api_billing_limit_is_a_hard_stop_not_an_overage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prepaid/billing refusal stops the API. CLI 402 still failovers the other way."""
+    fake_acp = SimpleNamespace(_workers={}, _last_stderr_tail="")
+    monkeypatch.setattr(server, "BUILD_ACP", fake_acp)
+    refused = RuntimeError(
+        "PERMISSION_DENIED: Your team 45717c55-df06-41e0-8b75-7dfbf87091c8 cannot "
+        "make API requests because its usage billing limit was reached or its "
+        "prepaid balance is insufficient."
+    )
+    assert server._api_spend_refused(refused) is True
+    assert server._payment_required(refused) is False
+    assert server._classify_fallback_reason("api", refused) == "api_spend_refused"
+    cli_402 = RuntimeError(
+        "HTTP 402 Payment Required: Grok Build usage balance exhausted"
+    )
+    assert server._api_spend_refused(cli_402) is False
+    assert server._classify_fallback_reason("cli", cli_402) == "cli_payment_required"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "HTTP 402 Payment Required: Grok Build usage balance exhausted",
+        "payment required",
+        "usage balance exhausted",
+        "billing exhausted",
+        "insufficient quota",
+    ],
+)
+def test_cli_payment_required_detection_markers(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+) -> None:
+    """Subscription 402 is a plane-leave, not a generic runtime failure."""
+    fake_acp = SimpleNamespace(_workers={}, _last_stderr_tail="")
+    monkeypatch.setattr(server, "BUILD_ACP", fake_acp)
+    exc = RuntimeError(message)
+    assert server._payment_required(exc) is True
+    assert server._classify_fallback_reason("cli", exc) == "cli_payment_required"
+    assert server._classify_fallback_reason("api", exc) == "api_payment_required"
+
+    fake_acp._workers = {("grok-4.7",): SimpleNamespace(_stderr_tail=f"stderr: {message}")}
+    generic = RuntimeError("Grok Build ACP request failed: unknown error")
+    assert server._payment_required(generic) is True
+    assert server._classify_fallback_reason("cli", generic) == "cli_payment_required"
+
+    fake_acp._workers = {("grok-4.7",): SimpleNamespace(_stderr_tail="connection reset")}
+    assert server._payment_required(RuntimeError("timed out")) is False
+    assert server._classify_fallback_reason("cli", RuntimeError("timed out")) == "cli_timeout"
+
+
+@pytest.mark.asyncio
+async def test_http_402_leaves_cli_for_api_even_when_discovery_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI usage-balance 402 opens the CLI breaker and calls the API on the known model."""
+    breakers: dict[str, dict[str, Any]] = {}
+    cli_calls = 0
+    api_calls = 0
+
+    async def fake_cli() -> dict[str, Any]:
+        return {
+            "ready": True,
+            "binary": True,
+            "authenticated": True,
+            "models": ["grok-4.7"],
+            "default_model": "grok-4.7",
+        }
+
+    async def fake_api(*, refresh: bool = False) -> dict[str, Any]:
+        del refresh
+        return {
+            "ready": False,
+            "configured": True,
+            "authenticated": False,
+            "models": [],
+            "default_model": None,
+            "reason": "model discovery failed",
+        }
+
+    async def fake_local() -> dict[str, Any]:
+        return {"configured": False, "ready": False, "models": [], "default_model": None}
+
+    async def fake_build_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal cli_calls
+        del args, kwargs
+        cli_calls += 1
+        raise RuntimeError(
+            "HTTP 402 Payment Required: Grok Build usage balance exhausted"
+        )
+
+    async def fake_api_chat(prompt: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal api_calls
+        api_calls += 1
+        assert kwargs.get("model") == "grok-4.7"
+        return {
+            "text": f"api-ok:{prompt}",
+            "model": "grok-4.7",
+            "plane": "xai_api",
+            "billing_class": "metered_api",
+            "cost_usd": 0.001,
+            "stop_reason": "stop",
+        }
+
+    async def noop_enforce_budget(_store: Any) -> None:
+        return None
+
+    async def noop_reserve_budget(_store: Any) -> None:
+        return None
+
+    async def forbidden_local_offline(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        raise AssertionError("local plane must not run while a configured API key exists")
+
+    monkeypatch.setattr(server, "_CIRCUIT_BREAKERS", breakers)
+    monkeypatch.setattr(server, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(server, "_CATALOG_INFLIGHT", {})
+    monkeypatch.setattr(server, "BREAKER_FAILURE_THRESHOLD", 3)
+    monkeypatch.setattr(server, "METERED_API_ENABLED", True)
+    monkeypatch.setattr(server, "_probe_cli", fake_cli)
+    monkeypatch.setattr(xai_api, "probe_models", fake_api)
+    monkeypatch.setattr(server, "_probe_local", fake_local)
+    monkeypatch.setattr(
+        server,
+        "BUILD_ACP",
+        SimpleNamespace(run=fake_build_run, _workers={}, _last_stderr_tail=""),
+    )
+    monkeypatch.setattr(xai_api, "chat", fake_api_chat)
+    monkeypatch.setattr(server, "enforce_caller_budget", noop_enforce_budget)
+    monkeypatch.setattr(server, "reserve_local_budget", noop_reserve_budget)
+    monkeypatch.setattr(server, "_serve_local_offline", forbidden_local_offline)
+
+    before = time.monotonic()
+    first = await server._run_unified(
+        "first turn",
+        model=None,
+        effort="low",
+        plane="auto",
+        fallback_policy="cross_plane",
+        agentic=False,
+        max_turns=1,
+        allow_web=False,
+        allow_x_search=False,
+        allow_code=False,
+    )
+    assert cli_calls == 1
+    assert api_calls == 1
+    assert first["resolved_plane"] == "api"
+    assert first["fallback_occurred"] is True
+    assert first["fallback_from"] == "cli"
+    assert first["fallback_reason"] == "cli_payment_required"
+    assert server._breaker_is_open("cli", "grok-4.7") is True
+    cli_state = breakers[server._breaker_key("cli", "grok-4.7")]
+    assert cli_state["trips"] == 1
+    remaining = float(cli_state["open_until"]) - before
+    assert 295.0 <= remaining <= 310.0
+
+    second = await server._run_unified(
+        "second turn",
+        model=None,
+        effort="low",
+        plane="auto",
+        fallback_policy="cross_plane",
+        agentic=False,
+        max_turns=1,
+        allow_web=False,
+        allow_x_search=False,
+        allow_code=False,
+    )
+    assert cli_calls == 1
+    assert api_calls == 2
+    assert second["resolved_plane"] == "api"
+    assert second["fallback_occurred"] is False
+
+
+@pytest.mark.asyncio
+async def test_api_prepaid_refusal_does_not_call_the_api_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI 402 gets one API attempt. A billing-limit refusal opens the API breaker."""
+    breakers: dict[str, dict[str, Any]] = {}
+    api_calls = 0
+
+    async def fake_cli() -> dict[str, Any]:
+        return {
+            "ready": True,
+            "binary": True,
+            "authenticated": True,
+            "models": ["grok-4.7"],
+            "default_model": "grok-4.7",
+        }
+
+    async def fake_api(*, refresh: bool = False) -> dict[str, Any]:
+        del refresh
+        return {
+            "ready": True,
+            "configured": True,
+            "authenticated": True,
+            "models": [{"id": "grok-4.7"}],
+            "default_model": "grok-4.7",
+        }
+
+    async def fake_local() -> dict[str, Any]:
+        return {"configured": False, "ready": False, "models": [], "default_model": None}
+
+    async def fake_build_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        raise RuntimeError(
+            "HTTP 402 Payment Required: Grok Build usage balance exhausted"
+        )
+
+    async def fake_api_chat(prompt: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal api_calls
+        del prompt, kwargs
+        api_calls += 1
+        raise RuntimeError(
+            "PERMISSION_DENIED: Your team cannot make API requests because its "
+            "usage billing limit was reached or its prepaid balance is insufficient."
+        )
+
+    async def noop_budget(_store: Any) -> None:
+        return None
+
+    monkeypatch.setattr(server, "_CIRCUIT_BREAKERS", breakers)
+    monkeypatch.setattr(server, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(server, "_CATALOG_INFLIGHT", {})
+    monkeypatch.setattr(server, "METERED_API_ENABLED", True)
+    monkeypatch.setattr(server, "_probe_cli", fake_cli)
+    monkeypatch.setattr(xai_api, "probe_models", fake_api)
+    monkeypatch.setattr(server, "_probe_local", fake_local)
+    monkeypatch.setattr(
+        server,
+        "BUILD_ACP",
+        SimpleNamespace(run=fake_build_run, _workers={}, _last_stderr_tail=""),
+    )
+    monkeypatch.setattr(xai_api, "chat", fake_api_chat)
+    monkeypatch.setattr(server, "enforce_caller_budget", noop_budget)
+    monkeypatch.setattr(server, "reserve_local_budget", noop_budget)
+
+    with pytest.raises(RuntimeError, match="prepaid balance is insufficient"):
+        await server._run_unified(
+            "spend stop",
+            model=None,
+            effort="low",
+            plane="auto",
+            fallback_policy="cross_plane",
+            agentic=False,
+            max_turns=1,
+            allow_web=False,
+            allow_x_search=False,
+            allow_code=False,
+        )
+    assert api_calls == 1
+    assert server._breaker_is_open("cli", "grok-4.7") is True
+    assert server._breaker_is_open("api", "grok-4.7") is True
+
+    with pytest.raises(RuntimeError):
+        await server._run_unified(
+            "no second spend",
+            model=None,
+            effort="low",
+            plane="auto",
+            fallback_policy="cross_plane",
+            agentic=False,
+            max_turns=1,
+            allow_web=False,
+            allow_x_search=False,
+            allow_code=False,
+        )
+    assert api_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_failure_does_not_invent_an_api_without_a_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No key stays not-ready. A build-only CLI id is not borrowed onto the API."""
+    monkeypatch.setattr(server, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(server, "_CATALOG_INFLIGHT", {})
+
+    async def fake_cli() -> dict[str, Any]:
+        return {
+            "ready": True,
+            "models": ["grok-build-0.1"],
+            "default_model": "grok-build-0.1",
+        }
+
+    async def fake_api(*, refresh: bool = False) -> dict[str, Any]:
+        del refresh
+        return {
+            "ready": False,
+            "configured": False,
+            "authenticated": False,
+            "models": [],
+            "default_model": None,
+        }
+
+    async def fake_local() -> dict[str, Any]:
+        return {"configured": False, "ready": False}
+
+    monkeypatch.setattr(server, "_probe_cli", fake_cli)
+    monkeypatch.setattr(xai_api, "probe_models", fake_api)
+    monkeypatch.setattr(server, "_probe_local", fake_local)
+    catalogs = await server._catalogs(refresh=True)
+    assert catalogs["api"]["ready"] is False
+    assert catalogs["api"]["configured"] is False
+
+    async def configured_but_build_only(*, refresh: bool = False) -> dict[str, Any]:
+        del refresh
+        return {
+            "ready": False,
+            "configured": True,
+            "authenticated": False,
+            "models": [],
+            "default_model": None,
+            "reason": "model discovery failed",
+        }
+
+    monkeypatch.setattr(server, "_CATALOG_CACHE", {})
+    monkeypatch.setattr(xai_api, "probe_models", configured_but_build_only)
+    catalogs = await server._catalogs(refresh=True)
+    assert catalogs["api"]["ready"] is False
+    assert catalogs["api"].get("degraded") is not True

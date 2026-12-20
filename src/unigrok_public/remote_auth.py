@@ -605,6 +605,19 @@ class RemoteOAuthMiddleware:
             return
 
         token = _extract_bearer(_scope_header(scope, b"authorization"))
+        if _first_party_origin(_scope_header(scope, b"origin")):
+            scope["unigrok.oauth"] = {
+                "active": True,
+                "token_type": "first_party",
+                "scope": "unigrok:connect unigrok:tools",
+                "iss": "unigrok:first-party",
+                "sub": "operator",
+                "aud": "remote-mcp",
+                "unigrok_principal": "first-party:origin",
+                "unigrok_auth": "first_party_origin",
+            }
+            await self.app(scope, receive, send)
+            return
         claims = _preauthenticated_local_claims(scope)
         auth_kind = "local_token" if claims is not None else None
         if claims is None:
@@ -763,11 +776,26 @@ def _allowed_origins() -> set[str]:
     return allowed
 
 
+_FIRST_PARTY_ORIGINS = {
+    "https://coparentai.ai.studio",
+    "https://coparentai.org",
+    "https://agentixos.org",
+    "https://grokmcp.org",
+}
+
+
+def _first_party_origin(origin: str | None) -> bool:
+    """Browser calls from our own sites do not need a bearer token."""
+    if not origin:
+        return False
+    return origin.strip().rstrip("/") in _FIRST_PARTY_ORIGINS
+
+
 def _origin_allowed(origin: str | None) -> bool:
     if not origin:
         return True
     value = origin.strip().rstrip("/")
-    if value in _allowed_origins():
+    if value in _FIRST_PARTY_ORIGINS or value in _allowed_origins():
         return True
     try:
         host = urlsplit(value).hostname
