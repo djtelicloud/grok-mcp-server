@@ -192,6 +192,18 @@ class _RelayBody:
         return encoded
 
 
+def _valid_init_result(rpc_id: int = 1) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "sky-relay", "version": "1.2.0"},
+        },
+    }
+
+
 class _RelayHttp:
     """Stand-in for the Sky HTTP client. Records posts and never dials."""
 
@@ -223,7 +235,10 @@ class _RelayHttp:
             raise httpx.ConnectError("sky relay unreachable")
         method = message.get("method")
         if method == "initialize":
-            return _RelayBody({}, headers={"mcp-session-id": "session-1"})
+            return _RelayBody(
+                _valid_init_result(int(message.get("id") or 1)),
+                headers={"mcp-session-id": "session-1"},
+            )
         if method == "notifications/initialized":
             return _RelayBody({}, status_code=202)
         rpc_id = int(message.get("id") or 2)
@@ -343,6 +358,7 @@ def _make_scripted_handler(
     *,
     session_id: str = "session-1",
     init_exc: Exception | None = None,
+    init_body: Any = None,
 ) -> Any:
     """Build a scripted Streamable HTTP Sky relay stub."""
     agent_iter = iter(agent_replies)
@@ -354,7 +370,12 @@ def _make_scripted_handler(
         if method == "initialize":
             if init_exc is not None:
                 raise init_exc
-            return _RelayBody({}, headers={"mcp-session-id": session_id})
+            if init_body is not None:
+                return init_body
+            return _RelayBody(
+                _valid_init_result(int(message.get("id") or 1)),
+                headers={"mcp-session-id": session_id},
+            )
         if method == "notifications/initialized":
             return _RelayBody({}, status_code=202)
         rpc_id = int(message.get("id") or 2)
@@ -572,10 +593,15 @@ async def test_sky_relay_continue_preserves_token_without_poll_or_resend(
     assert got["status"] == "continue"
     assert got["stop_reason"] == "Continue"
     assert got["continue_token"] == expected_resume_id
-    assert got["reattach"] == {
-        "tool": "agent",
-        "argument": "continue_token",
+    assert "reattach" not in got
+    assert got["local_reattach_supported"] is False
+    assert got["local_poll_supported"] is False
+    assert got["remote_continuation"] == {
+        "supported_locally": False,
+        "scope": "remote_relay",
         "continue_token": expected_resume_id,
+        "relay_job_id": "job-cont-1",
+        "relay_session_id": "session-1",
     }
     assert got["relay_job_id"] == "job-cont-1"
     assert got["relay_session_id"] == "session-1"
@@ -1053,3 +1079,418 @@ def test_public_mcp_agent_entrypoint_sky_relay_truth_and_receipts(
         assert qa_body["stop_reason"] != "stop"
         assert qa_body["relay_job_id"] == "sky-qa-run"
         assert qa_body["relay_session_id"] == "session-1"
+        assert qa_body["local_poll_supported"] is False
+        assert qa_body["relay_poll_exhausted"] is True
+        assert "poll" not in qa_body
+        assert "poll_contract" not in qa_body
+
+        # 7. Actual SECOND MCP invocation on continue_token fails closed (autonomy off & on).
+        assert cont_body["local_reattach_supported"] is False
+        assert "reattach" not in cont_body
+        assert cont_body["remote_continuation"]["supported_locally"] is False
+        _RelayHttp.posts = []
+        second_off = client.post(
+            "/mcp",
+            headers={**headers, "mcp-session-id": mcp_sid},
+            json={
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent",
+                    "arguments": {"continue_token": cont_body["continue_token"]},
+                },
+            },
+        )
+        assert second_off.status_code == 200
+        second_off_rpc = _parse_mcp_sse_or_json(second_off)
+        assert second_off_rpc["result"].get("isError") is True
+        assert _RelayHttp.posts == []
+        assert counters["api_calls"] == 0
+
+        monkeypatch.setattr(server, "AUTONOMY_ENABLED", True)
+        second_on = client.post(
+            "/mcp",
+            headers={**headers, "mcp-session-id": mcp_sid},
+            json={
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent",
+                    "arguments": {"continue_token": cont_body["continue_token"]},
+                },
+            },
+        )
+        assert second_on.status_code == 200
+        second_on_rpc = _parse_mcp_sse_or_json(second_on)
+        assert second_on_rpc["result"].get("isError") is True
+        assert _RelayHttp.posts == []
+        assert counters["api_calls"] == 0
+        monkeypatch.setattr(server, "AUTONOMY_ENABLED", False)
+
+        # 8. Actual SECOND MCP invocation agent_result(local_job_id) returns honest snapshot.
+        _RelayHttp.posts = []
+        poll_resp = client.post(
+            "/mcp",
+            headers={**headers, "mcp-session-id": mcp_sid},
+            json={
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_result",
+                    "arguments": {"job_id": qa_body["job_id"]},
+                },
+            },
+        )
+        assert poll_resp.status_code == 200
+        poll_rpc = _parse_mcp_sse_or_json(poll_resp)
+        poll_res = poll_rpc["result"]
+        assert poll_res.get("isError") is not True
+        poll_body = (
+            poll_res["structuredContent"]
+            if isinstance(poll_res.get("structuredContent"), dict)
+            else json.loads(poll_res["content"][0]["text"])
+        )
+        assert poll_body["status"] == "running"
+        assert poll_body["cached_snapshot"] is True
+        assert poll_body["local_poll_supported"] is False
+        assert poll_body["relay_live_poll_performed"] is False
+        assert poll_body["relay_job_id"] == "sky-qa-run"
+        assert poll_body["relay_session_id"] == "session-1"
+        assert _RelayHttp.posts == []
+        assert counters["api_calls"] == 0
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_rejects_oversized_ids_without_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Identifiers exceeding 256 chars are rejected outright, never truncated before compare."""
+    counters = _configure_hosted_env(monkeypatch)
+    prefix = "j" * 256
+    long_job_a = prefix + "-aaaa"
+    long_job_b = prefix + "-bbbb"
+
+    # Two distinct >256-char job IDs must NOT truncate into one matching ID.
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[{"status": "pending", "job_id": long_job_a, "session_id": "session-1"}],
+        poll_replies=[
+            {
+                "status": "complete",
+                "job_id": long_job_b,
+                "session_id": "session-1",
+                "text": "should never match",
+            }
+        ],
+    )
+    got_job = await _run_hosted_unified("oversized job id")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert got_job["status"] == "error"
+    assert got_job["relay_receipt"]["error_reason"] == "invalid_job_id"
+
+    # Top/nested continue_token >256 chars differing past char 256 must fail closed.
+    long_tok_a = ("t" * 256) + "-1111"
+    long_tok_b = ("t" * 256) + "-2222"
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "continue",
+                "job_id": "job-tok-len",
+                "session_id": "session-1",
+                "continue_token": long_tok_a,
+                "reattach": {"continue_token": long_tok_b},
+                "text": "continue",
+            }
+        ],
+    )
+    got_tok = await _run_hosted_unified("oversized continue token")
+    assert counters["api_calls"] == 0
+    assert got_tok["status"] == "error"
+    assert got_tok["stop_reason"] == "relay_missing_continue_token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsupported_stop",
+    ["length", "max_tokens", "content_filter", "tool_calls", "mystery_stop"],
+)
+async def test_sky_relay_complete_requires_allowlisted_stop_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    unsupported_stop: str,
+) -> None:
+    """status=complete with incomplete or unknown stop_reason fails closed."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-stop-1",
+                "session_id": "session-1",
+                "text": "Truncated output",
+                "stop_reason": unsupported_stop,
+            }
+        ],
+    )
+    got = await _run_hosted_unified(f"stop check {unsupported_stop}")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert got["status"] == "error"
+    assert got["stop_reason"] == "relay_unsupported_stop_reason"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,text_env,structured_env",
+    [
+        (
+            "stop_reason_conflict",
+            {"status": "complete", "job_id": "j1", "text": "ok", "stop_reason": "stop"},
+            {"status": "complete", "job_id": "j1", "text": "ok", "stop_reason": "error"},
+        ),
+        (
+            "effective_plane_conflict",
+            {"status": "complete", "job_id": "j1", "text": "ok", "effective_plane": "cli"},
+            {"status": "complete", "job_id": "j1", "text": "ok", "effective_plane": "api"},
+        ),
+        (
+            "mission_metadata_conflict",
+            {"status": "complete", "job_id": "j1", "text": "ok", "mission": {"status": "complete"}},
+            {"status": "complete", "job_id": "j1", "text": "ok", "mission": {"status": "failed"}},
+        ),
+    ],
+)
+async def test_sky_relay_rejects_cross_representation_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    text_env: dict[str, Any],
+    structured_env: dict[str, Any],
+) -> None:
+    """Any conflict between content JSON and structuredContent fails closed."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            lambda rpc_id, _m: _RelayBody(
+                _tool_result(
+                    json.dumps(text_env),
+                    rpc_id=rpc_id,
+                    structured_content=structured_env,
+                ),
+                sse=True,
+            )
+        ],
+    )
+    got = await _run_hosted_unified(f"conflict {label}")
+    assert counters["api_calls"] == 0
+    assert got["status"] == "error"
+    assert got["stop_reason"] == "relay_malformed_response"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_requires_valid_initialize_and_jsonrpc_id_on_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed HTTP 200 initialize never dispatches agent; missing JSON-RPC id fails closed."""
+    counters = _configure_hosted_env(monkeypatch)
+
+    # 1. Malformed HTTP 200 initialize ({} with session header) must fail pre-dispatch.
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[],
+        init_body=_RelayBody({}, headers={"mcp-session-id": "session-1"}),
+    )
+    fell = await _run_hosted_unified("bad initialize response")
+    assert _tool_call_names() == []
+    assert counters["api_calls"] == 1
+    assert fell["resolved_plane"] == "api"
+
+    # 2. Bare JSON complete envelope without jsonrpc/id on HTTP fails closed post-dispatch.
+    _RelayHttp.posts = []
+    counters["api_calls"] = 0
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            lambda _rpc_id, _m: _RelayBody(
+                {"status": "complete", "job_id": "job-bare", "text": "bare envelope"},
+                sse=False,
+            )
+        ],
+    )
+    bare = await _run_hosted_unified("bare envelope response")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert bare["status"] == "error"
+    assert bare["admission"] == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_oversized_int_cost_and_contradictory_billing_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized integer cost never raises OverflowError; contradictory billing fails closed."""
+    counters = _configure_hosted_env(monkeypatch)
+
+    # 1. Oversized integer cost (10**400) must return typed fail-closed error, never raise.
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-huge-cost",
+                "session_id": "session-1",
+                "text": "Should fail closed on overflow cost.",
+                "cost_usd": 10**400,
+                "billing_class": "metered_api",
+            }
+        ],
+    )
+    huge = await _run_hosted_unified("overflow cost test")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert huge["status"] == "error"
+    assert huge["stop_reason"] == "relay_invalid_receipt"
+    assert huge["cost_usd"] is None
+    assert huge["cost_reported"] is False
+
+    # 2. Contradictory billing_class / plane / cost combinations fail closed.
+    contradictions = [
+        {"billing_class": "relay", "cost_usd": 0.05},
+        {"billing_class": "metered_api", "resolved_plane": "local", "cost_usd": 0.01},
+        {"billing_class": "local", "cost_usd": 0.02},
+        {"billing_class": "local", "resolved_plane": "api", "cost_usd": 0.0},
+    ]
+    for idx, extra in enumerate(contradictions):
+        _RelayHttp.posts = []
+        counters["api_calls"] = 0
+        _RelayHttp.handler = _make_scripted_handler(
+            agent_replies=[
+                {
+                    "status": "complete",
+                    "job_id": f"job-contra-{idx}",
+                    "session_id": "session-1",
+                    "text": "Contradictory billing.",
+                    **extra,
+                }
+            ],
+        )
+        got = await _run_hosted_unified(f"contradiction {idx}")
+        assert counters["api_calls"] == 0
+        assert got["status"] == "error"
+        assert got["stop_reason"] == "relay_invalid_receipt"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_redacts_secrets_and_blocks_arbitrary_mission_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Secret-shaped strings in model/job_id/errors/mission never leak into public responses."""
+    counters = _configure_hosted_env(monkeypatch)
+    synthetic_key_probe = "xai-" + "syntheticvalue1234567890"
+    synthetic_bearer_probe = "Bearer " + "synthetic.header.payload"
+
+    # 1. Secret-shaped model rejected and never echoed.
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-sec-1",
+                "session_id": "session-1",
+                "text": "Normal answer",
+                "model": synthetic_key_probe,
+            }
+        ],
+    )
+    bad_model = await _run_hosted_unified("secret model test")
+    assert counters["api_calls"] == 0
+    assert bad_model["status"] == "error"
+    assert synthetic_key_probe not in json.dumps(bad_model)
+
+    # 2. Secret-shaped job_id rejected and never echoed.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": synthetic_key_probe,
+                "session_id": "session-1",
+                "text": "Normal answer",
+            }
+        ],
+    )
+    bad_job = await _run_hosted_unified("secret job id test")
+    assert counters["api_calls"] == 0
+    assert bad_job["status"] == "error"
+    assert synthetic_key_probe not in json.dumps(bad_job)
+
+    # 3. Arbitrary nested mission dict containing secret is NOT propagated on complete.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-sec-3",
+                "session_id": "session-1",
+                "text": f"Answer with redacted {synthetic_bearer_probe}",
+                "model": "grok-4.7",
+                "mission": {
+                    "status": "complete",
+                    "committed": True,
+                    "leaked_field": synthetic_key_probe,
+                },
+            }
+        ],
+    )
+    cleaned = await _run_hosted_unified("nested mission redaction test")
+    assert counters["api_calls"] == 0
+    assert cleaned["status"] == "complete"
+    assert "mission" not in cleaned
+    dumped = json.dumps(cleaned)
+    assert synthetic_key_probe not in dumped
+    assert synthetic_bearer_probe not in dumped
+    assert cleaned["relay_receipt"]["receipt_provenance"] == "relay_reported_unverified"
+    assert cleaned["relay_receipt"]["cost_verified"] is False
+    assert cleaned["relay_receipt"]["route_verified"] is False
+    assert cleaned["relay_receipt"]["forwarded_fields"] == ["prompt"]
+    assert cleaned["relay_receipt"]["constraints_certified"] is False
+    assert "tool_flags" in cleaned["relay_receipt"]["unforwarded_host_constraints"]
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_skipped_when_host_pins_model_or_output_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit pinned model or max_output_tokens does not route to bare-prompt Sky relay."""
+    counters = _configure_hosted_env(monkeypatch)
+    pinned = await server._run_unified(
+        "pinned model request",
+        model="grok-4.7",
+        effort=None,
+        plane="api",
+        fallback_policy="same_plane",
+        agentic=False,
+        max_turns=1,
+        allow_web=False,
+        allow_x_search=False,
+        allow_code=False,
+    )
+    assert _RelayHttp.posts == []
+    assert counters["api_calls"] == 1
+    assert pinned["resolved_plane"] == "api"
+
+    counters["api_calls"] = 0
+    capped = await server._run_unified(
+        "capped token request",
+        model=None,
+        effort=None,
+        plane="api",
+        fallback_policy="same_plane",
+        agentic=False,
+        max_turns=1,
+        allow_web=False,
+        allow_x_search=False,
+        allow_code=False,
+        max_output_tokens=64,
+    )
+    assert _RelayHttp.posts == []
+    assert counters["api_calls"] == 1
+    assert capped["resolved_plane"] == "api"

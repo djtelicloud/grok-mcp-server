@@ -3700,8 +3700,21 @@ async def _run_unified(
     async def _call(target: Literal["cli", "api"], call_prompt: str) -> dict[str, Any]:
         target_model = model or _lead_model(catalogs, target)
         if target == "api":
-            if is_cloudrun_runtime():
-                relayed = await ask_sky_relay(call_prompt)
+            if is_cloudrun_runtime() and model is None and max_output_tokens is None:
+                unforwarded: list[str] = []
+                if plane != "auto":
+                    unforwarded.append("requested_plane")
+                if effort is not None:
+                    unforwarded.append("effort")
+                if max_turns != 1:
+                    unforwarded.append("max_turns")
+                if not agentic or not (allow_web and allow_x_search and allow_code):
+                    unforwarded.append("tool_flags")
+                if system_context:
+                    unforwarded.append("system_context")
+                relayed = await ask_sky_relay(
+                    call_prompt, unforwarded_constraints=unforwarded
+                )
                 if relayed is not None:
                     return relayed
             _require_metered_api_enabled()
@@ -6613,6 +6626,11 @@ async def agent(
                 },
             }
         )
+        if result.get("resolved_plane") == "sky_relay" or result.get("plane") == "sky_relay":
+            agent_tools_meta = result.get("agent_tools")
+            if isinstance(agent_tools_meta, dict):
+                agent_tools_meta["relay_forwarded_fields"] = ["prompt"]
+                agent_tools_meta["relay_constraints_certified"] = False
         if governor_execution is not None:
             result["governor_execution"] = governor_execution
         # Soft-continue markers + cream-first host text (ranks 4–5).
@@ -7004,7 +7022,18 @@ async def agent_result(
             stored["status"] in TERMINAL_JOB_STATUSES
             and stored["payload"] is not None
         ):
-            return _apply_job_enrichment(normalized, stored["payload"])
+            payload = _apply_job_enrichment(normalized, stored["payload"])
+            if (
+                isinstance(payload, dict)
+                and payload.get("plane") == "sky_relay"
+                and str(payload.get("status") or "").strip().casefold() != "complete"
+            ):
+                snapshot = dict(payload)
+                snapshot["cached_snapshot"] = True
+                snapshot["local_poll_supported"] = False
+                snapshot["relay_live_poll_performed"] = False
+                return snapshot
+            return payload
         return {
             "status": "lost",
             "job_id": normalized,

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import math
 import os
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -22,6 +24,9 @@ _READ_TIMEOUT_SECONDS = 25.0
 _DEADLINE_SECONDS = 40.0
 _MAX_POLLS = 6
 _MAX_TEXT = 100_000
+_MAX_ID_CHARS = 256
+_MAX_REPORTED_COST_USD = 1_000_000.0
+_MAX_LEDGER_CURSOR = 1_000_000_000
 
 _POLLABLE_NONTERMINAL_STATUSES: frozenset[str] = frozenset(
     {"pending", "running", "verifying", "queued"}
@@ -32,35 +37,34 @@ _WAIT_NONTERMINAL_STATUSES: frozenset[str] = frozenset(
 _TRUTHFUL_TERMINAL_STATUSES: frozenset[str] = frozenset(
     {"escalated", "cancelled", "budget_exhausted", "error", "failed", "lost"}
 )
-_CONTRADICTORY_COMPLETE_STOPS: frozenset[str] = frozenset(
-    {
-        "error",
-        "failed",
-        "cancelled",
-        "canceled",
-        "budgetexhausted",
-        "escalated",
-        "inprogress",
-        "continue",
-        "interrupted",
-    }
-)
+_SUPPORTED_COMPLETE_STOPS: frozenset[str] = frozenset({"stop", "endturn"})
 _COMPLETE_LIKE_STOPS: frozenset[str] = frozenset({"stop", "endturn"})
-_CONFLICT_CHECK_KEYS: tuple[str, ...] = (
-    "status",
-    "job_id",
-    "session_id",
-    "mcp_session_id",
-    "session",
-    "continue_token",
-    "text",
-    "model",
-    "cost_usd",
-    "billing_class",
-    "resolved_plane",
-    "plane",
+
+_ZERO_COST_BILLING_CLASSES: frozenset[str] = frozenset(
+    {"free", "local", "free_local", "subscription", "flat_rate", "zero_cost", "relay"}
 )
+_METERED_BILLING_CLASSES: frozenset[str] = frozenset(
+    {"metered_api", "metered", "api", "paid"}
+)
+_ALLOWED_BILLING_CLASSES: frozenset[str] = (
+    _ZERO_COST_BILLING_CLASSES | _METERED_BILLING_CLASSES | frozenset({"unknown"})
+)
+_LOCAL_PLANES: frozenset[str] = frozenset({"local", "free_local", "offline_local"})
+_METERED_PLANES: frozenset[str] = frozenset({"api", "xai_api_key", "metered_api"})
 _USAGE_INT_FIELDS: tuple[str, ...] = ("input_tokens", "output_tokens", "total_tokens")
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~:/+-]+$")
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+_SAFE_HASH_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_EXTRA_SECRET_RE = re.compile(
+    r"(?i)(?:\bAKIA[0-9A-Z]{16}\b"
+    r"|\b(?:xai|sk|gh[opusr]|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b"
+    r"|\bBearer\s+\S+"
+    r"|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----"
+    r"|\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|password|authorization)\s*[:=]\s*\S+)"
+)
 
 OutcomeKind = Literal[
     "complete",
@@ -130,14 +134,30 @@ def relay_url() -> str | None:
     return raw
 
 
+def _contains_secret(value: str) -> bool:
+    return redact_secrets(value) != value or bool(_EXTRA_SECRET_RE.search(value))
+
+
+def _redact(value: Any, *, limit: int = 1000) -> str:
+    text = redact_secrets(str(value or ""))
+    text = _EXTRA_SECRET_RE.sub("[REDACTED]", text)
+    return text.strip()[:limit]
+
+
 def _normalize_stop(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
 
 
 def _nonstop_reason(raw: Any, *, default: str) -> str:
-    if isinstance(raw, str) and raw.strip():
-        cleaned = raw.strip()[:80]
-        if _normalize_stop(cleaned) not in _COMPLETE_LIKE_STOPS:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if (
+            cleaned
+            and len(cleaned) <= 64
+            and _SAFE_LABEL_RE.fullmatch(cleaned)
+            and not _contains_secret(cleaned)
+            and _normalize_stop(cleaned) not in _COMPLETE_LIKE_STOPS
+        ):
             return cleaned
     return default
 
@@ -145,10 +165,8 @@ def _nonstop_reason(raw: Any, *, default: str) -> str:
 def _clean_text(value: Any, *, limit: int = _MAX_TEXT) -> str | None:
     if not isinstance(value, str):
         return None
-    cleaned = redact_secrets(value).strip()
-    if not cleaned:
-        return None
-    return cleaned[:limit]
+    cleaned = _redact(value, limit=limit)
+    return cleaned or None
 
 
 def _default_receipt() -> dict[str, Any]:
@@ -162,94 +180,225 @@ def _default_receipt() -> dict[str, Any]:
     }
 
 
-def _extract_receipt(body: dict[str, Any]) -> dict[str, Any]:
-    raw_model = body.get("model")
-    model = (
-        raw_model.strip()[:160]
-        if isinstance(raw_model, str) and raw_model.strip()
-        else None
-    )
+def _validate_exact_str(
+    raw: Any,
+    *,
+    pattern: re.Pattern[str],
+    max_len: int,
+) -> tuple[bool, str | None]:
+    """Validate an exact bounded non-secret string without truncating it."""
+    if not isinstance(raw, str):
+        return False, None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > max_len:
+        return False, None
+    if not pattern.fullmatch(cleaned) or _contains_secret(cleaned):
+        return False, None
+    return True, cleaned
 
-    raw_cost = body.get("cost_usd")
+
+def _validate_optional_str_id(
+    body: dict[str, Any],
+    key: str,
+    *,
+    allow_none: bool = False,
+    pattern: re.Pattern[str] = _SAFE_ID_RE,
+    max_len: int = _MAX_ID_CHARS,
+) -> tuple[bool, str | None]:
+    """Validate an optional identifier key strictly; never truncate."""
+    if key not in body:
+        return True, None
+    raw = body[key]
+    if raw is None:
+        return (True, None) if allow_none else (False, None)
+    return _validate_exact_str(raw, pattern=pattern, max_len=max_len)
+
+
+def _extract_receipt(body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Extract and cross-check observed relay receipt fields without overflow or leaks."""
+    receipt = _default_receipt()
+
+    # 1. Model (optional, bounded, non-secret).
+    if "model" in body and body["model"] is not None:
+        ok, model = _validate_exact_str(
+            body["model"], pattern=_SAFE_MODEL_RE, max_len=128
+        )
+        if not ok:
+            return _default_receipt(), "invalid_model"
+        receipt["model"] = model
+
+    # 2. Cost (optional, bounded finite float, safe against int->float OverflowError).
     cost_usd: float | None = None
     cost_reported = False
-    if (
-        isinstance(raw_cost, (int, float))
-        and not isinstance(raw_cost, bool)
-        and math.isfinite(raw_cost)
-        and raw_cost >= 0.0
-    ):
-        cost_usd = float(raw_cost)
+    if "cost_usd" in body and body["cost_usd"] is not None:
+        raw_cost = body["cost_usd"]
+        if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+            return _default_receipt(), "invalid_cost_usd"
+        try:
+            cost_val = float(raw_cost)
+        except (OverflowError, ValueError, TypeError):
+            return _default_receipt(), "invalid_cost_usd"
+        if (
+            not math.isfinite(cost_val)
+            or cost_val < 0.0
+            or cost_val > _MAX_REPORTED_COST_USD
+        ):
+            return _default_receipt(), "invalid_cost_usd"
+        cost_usd = cost_val
         cost_reported = True
+    receipt["cost_usd"] = cost_usd
+    receipt["cost_reported"] = cost_reported
 
-    upstream_plane: str | None = None
+    # 3. Plane fields (optional, non-secret, consistent across resolved/effective).
+    plane_values: dict[str, str] = {}
     for key in ("resolved_plane", "effective_plane", "plane"):
-        candidate = body.get(key)
-        if isinstance(candidate, str) and candidate.strip():
-            upstream_plane = candidate.strip()[:64]
-            break
+        if key in body and body[key] is not None:
+            ok, val = _validate_exact_str(body[key], pattern=_SAFE_LABEL_RE, max_len=64)
+            if not ok or val is None:
+                return _default_receipt(), f"invalid_{key}"
+            plane_values[key] = val.casefold()
+    if (
+        "resolved_plane" in plane_values
+        and "effective_plane" in plane_values
+        and plane_values["resolved_plane"] != plane_values["effective_plane"]
+    ):
+        return _default_receipt(), "contradictory_plane_fields"
+    upstream_plane = (
+        plane_values.get("resolved_plane")
+        or plane_values.get("effective_plane")
+        or plane_values.get("plane")
+    )
+    receipt["upstream_plane"] = upstream_plane
 
-    upstream_route: str | None = None
+    # 4. Route (optional, non-secret, consistent between orchestration.route and route).
+    orch_route: str | None = None
     orch = body.get("orchestration")
-    if isinstance(orch, dict):
-        route_val = orch.get("route")
-        if isinstance(route_val, str) and route_val.strip():
-            upstream_route = route_val.strip()[:80]
-    if upstream_route is None:
-        route_val = body.get("route")
-        if isinstance(route_val, str) and route_val.strip():
-            upstream_route = route_val.strip()[:80]
+    if orch is not None:
+        if not isinstance(orch, dict):
+            return _default_receipt(), "invalid_orchestration"
+        if "route" in orch and orch["route"] is not None:
+            ok, val = _validate_exact_str(
+                orch["route"], pattern=_SAFE_LABEL_RE, max_len=64
+            )
+            if not ok:
+                return _default_receipt(), "invalid_route"
+            orch_route = val
+    top_route: str | None = None
+    if "route" in body and body["route"] is not None:
+        ok, val = _validate_exact_str(body["route"], pattern=_SAFE_LABEL_RE, max_len=64)
+        if not ok:
+            return _default_receipt(), "invalid_route"
+        top_route = val
+    if orch_route is not None and top_route is not None and orch_route != top_route:
+        return _default_receipt(), "contradictory_route_fields"
+    receipt["upstream_route"] = orch_route or top_route
 
-    raw_billing = body.get("billing_class")
-    if isinstance(raw_billing, str) and raw_billing.strip():
-        billing_class = raw_billing.strip()[:64]
+    # 5. Billing class (optional, allowlisted, cross-checked against cost and plane).
+    explicit_billing: str | None = None
+    if "billing_class" in body and body["billing_class"] is not None:
+        ok, raw_bc = _validate_exact_str(
+            body["billing_class"], pattern=_SAFE_LABEL_RE, max_len=64
+        )
+        if not ok or raw_bc is None:
+            return _default_receipt(), "invalid_billing_class"
+        normalized_bc = raw_bc.casefold()
+        if normalized_bc not in _ALLOWED_BILLING_CLASSES:
+            return _default_receipt(), "invalid_billing_class"
+        explicit_billing = normalized_bc
+
+    if explicit_billing is not None:
+        billing_class = explicit_billing
     elif cost_reported and cost_usd is not None and cost_usd > 0.0:
         billing_class = "metered_api"
-    elif upstream_plane in {"api", "xai_api_key"}:
+    elif upstream_plane in _METERED_PLANES:
         billing_class = "metered_api"
     elif cost_reported and cost_usd == 0.0:
         billing_class = "relay"
     else:
         billing_class = "unknown"
 
-    receipt: dict[str, Any] = {
-        "model": model,
-        "cost_usd": cost_usd,
-        "cost_reported": cost_reported,
-        "billing_class": billing_class,
-        "upstream_plane": upstream_plane,
-        "upstream_route": upstream_route,
-    }
+    # Cross-check billing_class / upstream_plane / cost_usd contradictions.
+    if cost_reported and cost_usd is not None and cost_usd > 0.0:
+        if billing_class in _ZERO_COST_BILLING_CLASSES:
+            return _default_receipt(), "contradictory_billing_and_cost"
+        if upstream_plane in _LOCAL_PLANES:
+            return _default_receipt(), "contradictory_plane_and_cost"
+    if billing_class in _METERED_BILLING_CLASSES and upstream_plane in _LOCAL_PLANES:
+        return _default_receipt(), "contradictory_billing_and_plane"
+    if (
+        billing_class in {"local", "free_local", "subscription", "free"}
+        and upstream_plane in _METERED_PLANES
+    ):
+        return _default_receipt(), "contradictory_billing_and_plane"
+
+    receipt["billing_class"] = billing_class
+
+    # 6. Bounded non-negative integer usage tokens.
     for key in _USAGE_INT_FIELDS:
-        val = body.get(key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        if key in body and body[key] is not None:
+            val = body[key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 10**12:
+                return _default_receipt(), f"invalid_{key}"
             receipt[key] = val
-    return receipt
+
+    return receipt, None
 
 
-def _extract_preserved_metadata(body: dict[str, Any]) -> dict[str, Any]:
+def _extract_safe_scalars(body: dict[str, Any]) -> dict[str, Any]:
+    """Allowlist only bounded, non-secret scalar fields; never propagate raw dicts."""
     preserved: dict[str, Any] = {}
-    for key in ("autonomy", "mission", "reattach"):
-        val = body.get(key)
-        if isinstance(val, dict):
-            preserved[key] = dict(val)
     cursor = body.get("ledger_cursor")
-    if isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0:
+    if (
+        isinstance(cursor, int)
+        and not isinstance(cursor, bool)
+        and 0 <= cursor <= _MAX_LEDGER_CURSOR
+    ):
         preserved["ledger_cursor"] = cursor
     acc = body.get("acceptance_hash")
-    if isinstance(acc, str) and acc.strip():
-        preserved["acceptance_hash"] = acc.strip()[:128]
-    refs = body.get("artifact_refs")
-    if isinstance(refs, list) and all(isinstance(item, str) for item in refs):
-        preserved["artifact_refs"] = [item[:256] for item in refs[:50]]
-    for key in ("proposed_text", "status_text"):
-        val = _clean_text(body.get(key))
-        if val:
-            preserved[key] = val
+    if acc is not None:
+        ok, safe_acc = _validate_exact_str(acc, pattern=_SAFE_HASH_RE, max_len=128)
+        if ok and safe_acc is not None:
+            preserved["acceptance_hash"] = safe_acc
     err_type = body.get("error_type")
-    if isinstance(err_type, str) and err_type.strip():
-        preserved["error_type"] = err_type.strip()[:160]
+    if err_type is not None:
+        ok, safe_err = _validate_exact_str(err_type, pattern=_SAFE_LABEL_RE, max_len=64)
+        if ok and safe_err is not None:
+            preserved["error_type"] = safe_err
+    status_text = _clean_text(body.get("status_text"), limit=2000)
+    if status_text:
+        preserved["status_text"] = status_text
     return preserved
+
+
+def _check_nested_status_contradictions(body: dict[str, Any], status: str) -> str | None:
+    """Detect contradictions between top-level status and nested mission/autonomy hints."""
+    mission = body.get("mission")
+    if mission is not None:
+        if not isinstance(mission, dict):
+            return "invalid_mission_metadata"
+        m_status = mission.get("status")
+        if isinstance(m_status, str) and m_status.strip():
+            m_norm = m_status.strip().casefold()
+            if status == "complete" and m_norm != "complete":
+                return "contradictory_mission_status"
+            if status in _TRUTHFUL_TERMINAL_STATUSES and m_norm == "complete":
+                return "contradictory_mission_status"
+        if status == "complete" and mission.get("committed") is False:
+            return "contradictory_mission_committed"
+
+    autonomy = body.get("autonomy")
+    if autonomy is not None:
+        if not isinstance(autonomy, dict):
+            return "invalid_autonomy_metadata"
+        if status == "complete" and autonomy.get("committed") is False:
+            return "contradictory_autonomy_committed"
+        a_status = autonomy.get("status")
+        if isinstance(a_status, str) and a_status.strip():
+            a_norm = a_status.strip().casefold()
+            if status == "complete" and a_norm not in {"complete", "committed"}:
+                return "contradictory_autonomy_status"
+
+    return None
 
 
 def _content_text_from_result(result: dict[str, Any]) -> tuple[bool, str | None]:
@@ -288,10 +437,15 @@ def _malformed(
     session: str | None = None,
     receipt: dict[str, Any] | None = None,
 ) -> RelayOutcome:
+    safe_reason = _redact(reason, limit=120)
+    safe_text = _redact(
+        text or f"Sky relay returned a malformed or invalid response ({safe_reason}).",
+        limit=1000,
+    )
     return RelayOutcome(
         kind="malformed",
         status="error",
-        text=text or f"Sky relay returned a malformed or invalid response ({reason}).",
+        text=safe_text,
         job_id=job_id,
         session_id=session_id,
         session=session,
@@ -299,11 +453,15 @@ def _malformed(
         stop_reason=stop_reason,
         receipt=receipt if receipt is not None else _default_receipt(),
         envelope={},
-        error_reason=reason,
+        error_reason=safe_reason,
     )
 
 
-def _extract_envelope(payload: Any) -> tuple[dict[str, Any] | None, RelayOutcome | None]:
+def _extract_envelope(
+    payload: Any,
+    *,
+    require_jsonrpc: bool = False,
+) -> tuple[dict[str, Any] | None, RelayOutcome | None]:
     """Extract a validated structured envelope dict or return a fail-closed outcome."""
     if not isinstance(payload, dict):
         return None, _malformed("non_dict_payload")
@@ -346,6 +504,8 @@ def _extract_envelope(payload: Any) -> tuple[dict[str, Any] | None, RelayOutcome
         )
 
     if "result" in payload:
+        if require_jsonrpc and payload.get("jsonrpc") != "2.0":
+            return None, _malformed("missing_jsonrpc_version")
         result = payload.get("result")
         if not isinstance(result, dict):
             return None, _malformed("non_dict_result")
@@ -399,15 +559,15 @@ def _extract_envelope(payload: Any) -> tuple[dict[str, Any] | None, RelayOutcome
                 return None, _malformed("non_object_content")
 
         if content_dict is not None and isinstance(structured, dict):
-            for key in _CONFLICT_CHECK_KEYS:
-                if (
-                    key in content_dict
-                    and key in structured
-                    and content_dict[key] is not None
-                    and structured[key] is not None
-                    and content_dict[key] != structured[key]
-                ):
-                    return None, _malformed(f"contradictory_structured_field:{key}")
+            # Check EVERY shared key across text JSON and structuredContent.
+            for key in sorted(set(content_dict) & set(structured)):
+                c_val = content_dict[key]
+                s_val = structured[key]
+                if c_val is not None and s_val is not None and c_val != s_val:
+                    safe_key = (
+                        key if _SAFE_LABEL_RE.fullmatch(key) else "field"
+                    )
+                    return None, _malformed(f"contradictory_structured_field:{safe_key}")
             return {**content_dict, **structured}, None
         if isinstance(structured, dict):
             return structured, None
@@ -415,7 +575,7 @@ def _extract_envelope(payload: Any) -> tuple[dict[str, Any] | None, RelayOutcome
             return content_dict, None
         return None, _malformed("empty_result_envelope")
 
-    if "jsonrpc" in payload:
+    if require_jsonrpc or "jsonrpc" in payload:
         return None, _malformed("missing_jsonrpc_result")
 
     if "status" in payload:
@@ -432,6 +592,21 @@ def _extract_envelope(payload: Any) -> tuple[dict[str, Any] | None, RelayOutcome
         return None, _malformed("non_object_text_payload")
 
     return None, _malformed("missing_envelope")
+
+
+def _is_valid_jsonrpc_response(msg: Any, expected_rpc_id: int) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    if msg.get("jsonrpc") != "2.0":
+        return False
+    if "id" not in msg:
+        return False
+    msg_id = msg["id"]
+    if type(msg_id) is not int or msg_id != expected_rpc_id:
+        return False
+    has_result = "result" in msg
+    has_error = "error" in msg
+    return has_result ^ has_error
 
 
 def _payload_from_response(
@@ -468,37 +643,50 @@ def _payload_from_response(
             raise ValueError("empty SSE response from relay")
         if expected_rpc_id is not None:
             for msg in reversed(messages):
-                if isinstance(msg, dict) and msg.get("id") == expected_rpc_id:
+                if _is_valid_jsonrpc_response(msg, expected_rpc_id):
                     return msg
-            raise ValueError("missing matching JSON-RPC id in SSE response")
+            raise ValueError("missing matching JSON-RPC 2.0 response in SSE stream")
         return messages[-1]
     if not raw.strip():
         raise ValueError("empty response body from relay")
     parsed = json.loads(raw)
-    if (
-        expected_rpc_id is not None
-        and isinstance(parsed, dict)
-        and "id" in parsed
-        and parsed.get("id") != expected_rpc_id
+    if expected_rpc_id is not None and not _is_valid_jsonrpc_response(
+        parsed, expected_rpc_id
     ):
-        raise ValueError("mismatched JSON-RPC id in relay response")
+        raise ValueError("invalid or mismatched JSON-RPC 2.0 response")
     return parsed
 
 
-def _validate_optional_str_id(
-    body: dict[str, Any],
-    key: str,
-    *,
-    allow_none: bool = False,
-) -> tuple[bool, str | None]:
-    if key not in body:
-        return True, None
-    raw = body[key]
-    if raw is None:
-        return (True, None) if allow_none else (False, None)
-    if not isinstance(raw, str) or not raw.strip():
-        return False, None
-    return True, raw.strip()[:256]
+def _validate_initialize_payload(payload: Any) -> bool:
+    """Require a valid MCP initialize result with protocolVersion and serverInfo."""
+    if not isinstance(payload, dict) or payload.get("error"):
+        return False
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return False
+    proto_ok, _ = _validate_exact_str(
+        result.get("protocolVersion"), pattern=_SAFE_LABEL_RE, max_len=64
+    )
+    if not proto_ok:
+        return False
+    server_info = result.get("serverInfo")
+    if not isinstance(server_info, dict):
+        return False
+    name_ok, _ = _validate_exact_str(
+        server_info.get("name"), pattern=_SAFE_MODEL_RE, max_len=128
+    )
+    if not name_ok:
+        return False
+    if "version" in server_info and server_info["version"] is not None:
+        ver_ok, _ = _validate_exact_str(
+            server_info["version"], pattern=_SAFE_LABEL_RE, max_len=64
+        )
+        if not ver_ok:
+            return False
+    if "capabilities" in result and result["capabilities"] is not None:
+        if not isinstance(result["capabilities"], dict):
+            return False
+    return True
 
 
 def _interpret(
@@ -507,21 +695,19 @@ def _interpret(
     expected_job_id: str | None = None,
     expected_session_id: str | None = None,
     expected_session: str | None = None,
+    require_jsonrpc: bool = False,
 ) -> RelayOutcome:
     """Strictly classify a Sky relay payload; never promote non-complete states."""
-    body, failure = _extract_envelope(payload)
+    body, failure = _extract_envelope(payload, require_jsonrpc=require_jsonrpc)
     if failure is not None or body is None:
         return failure or _malformed("missing_envelope")
 
-    receipt = _extract_receipt(body)
-    metadata = _extract_preserved_metadata(body)
+    receipt, receipt_error = _extract_receipt(body)
+    metadata = _extract_safe_scalars(body)
 
     raw_status = body.get("status")
     if not isinstance(raw_status, str) or not raw_status.strip():
-        return _malformed(
-            "missing_or_invalid_status",
-            receipt=receipt,
-        )
+        return _malformed("missing_or_invalid_status")
     status = raw_status.strip().casefold()
 
     job_ok, job_id = _validate_optional_str_id(
@@ -530,20 +716,27 @@ def _interpret(
         allow_none=False,
     )
     if not job_ok:
-        return _malformed("invalid_job_id", receipt=receipt)
+        return _malformed(
+            "invalid_job_id",
+            text="Sky relay returned an invalid or out-of-bounds job_id; failing closed.",
+        )
 
     sid_ok, env_sid = _validate_optional_str_id(body, "session_id", allow_none=True)
     mcp_sid_ok, env_mcp_sid = _validate_optional_str_id(
         body, "mcp_session_id", allow_none=True
     )
     if not sid_ok or not mcp_sid_ok:
-        return _malformed("invalid_session_id", job_id=job_id, receipt=receipt)
+        return _malformed(
+            "invalid_session_id",
+            text="Sky relay returned an invalid session_id; failing closed.",
+            job_id=expected_job_id or job_id,
+        )
     if env_sid is not None and env_mcp_sid is not None and env_sid != env_mcp_sid:
         return _malformed(
             "contradictory_session_id",
             stop_reason="relay_session_mismatch",
-            job_id=job_id,
-            receipt=receipt,
+            text="Sky relay returned conflicting session identifiers; failing closed.",
+            job_id=expected_job_id or job_id,
         )
     resolved_env_sid = env_sid or env_mcp_sid
 
@@ -551,23 +744,19 @@ def _interpret(
     if not sess_ok:
         return _malformed(
             "invalid_session",
-            job_id=job_id,
+            text="Sky relay returned an invalid session name; failing closed.",
+            job_id=expected_job_id or job_id,
             session_id=resolved_env_sid,
-            receipt=receipt,
         )
 
     if expected_job_id is not None and job_id != expected_job_id:
         return _malformed(
             "job_id_mismatch",
             stop_reason="relay_job_mismatch",
-            text=(
-                f"Sky relay returned job_id={job_id!r}, expected {expected_job_id!r}; "
-                "refusing to accept mismatched job output."
-            ),
+            text="Sky relay returned a mismatched job_id; refusing to accept output.",
             job_id=expected_job_id,
             session_id=resolved_env_sid or expected_session_id,
             session=env_session or expected_session,
-            receipt=receipt,
         )
 
     if (
@@ -585,7 +774,6 @@ def _interpret(
             job_id=expected_job_id or job_id,
             session_id=expected_session_id,
             session=env_session or expected_session,
-            receipt=receipt,
         )
 
     if expected_session is not None and env_session != expected_session:
@@ -599,6 +787,34 @@ def _interpret(
             job_id=expected_job_id or job_id,
             session_id=resolved_env_sid or expected_session_id,
             session=expected_session,
+        )
+
+    if receipt_error is not None:
+        return _malformed(
+            receipt_error,
+            stop_reason="relay_invalid_receipt",
+            text=(
+                f"Sky relay returned an invalid or contradictory receipt ({receipt_error}); "
+                "failing closed without retry."
+            ),
+            job_id=expected_job_id or job_id,
+            session_id=resolved_env_sid or expected_session_id,
+            session=env_session or expected_session,
+            receipt=_default_receipt(),
+        )
+
+    nested_conflict = _check_nested_status_contradictions(body, status)
+    if nested_conflict is not None:
+        return _malformed(
+            nested_conflict,
+            stop_reason="relay_malformed_response",
+            text=(
+                f"Sky relay returned contradictory nested status metadata ({nested_conflict}); "
+                "failing closed."
+            ),
+            job_id=expected_job_id or job_id,
+            session_id=resolved_env_sid or expected_session_id,
+            session=env_session or expected_session,
             receipt=receipt,
         )
 
@@ -613,28 +829,32 @@ def _interpret(
                 receipt=receipt,
             )
         raw_stop = body.get("stop_reason")
-        if raw_stop is not None and not isinstance(raw_stop, str):
+        if raw_stop is None or (isinstance(raw_stop, str) and not raw_stop.strip()):
+            stop_reason = "stop"
+        elif (
+            isinstance(raw_stop, str)
+            and _normalize_stop(raw_stop) in _SUPPORTED_COMPLETE_STOPS
+            and len(raw_stop.strip()) <= 64
+            and not _contains_secret(raw_stop.strip())
+        ):
+            stop_reason = raw_stop.strip()
+        else:
+            observed_stop = (
+                _redact(raw_stop, limit=64) if isinstance(raw_stop, str) else "non_string"
+            )
+            bad_receipt = {**receipt, "observed_stop_reason": observed_stop}
             return _malformed(
-                "invalid_stop_reason",
+                "unsupported_complete_stop_reason",
+                stop_reason="relay_unsupported_stop_reason",
+                text=(
+                    "Sky relay returned status=complete with an unsupported or incomplete "
+                    "stop_reason; failing closed."
+                ),
                 job_id=job_id,
                 session_id=resolved_env_sid,
                 session=env_session,
-                receipt=receipt,
+                receipt=bad_receipt,
             )
-        stop_norm = _normalize_stop(raw_stop)
-        if stop_norm in _CONTRADICTORY_COMPLETE_STOPS:
-            return _malformed(
-                f"contradictory_stop_reason:{raw_stop}",
-                job_id=job_id,
-                session_id=resolved_env_sid,
-                session=env_session,
-                receipt=receipt,
-            )
-        stop_reason = (
-            raw_stop.strip()[:80]
-            if isinstance(raw_stop, str) and raw_stop.strip()
-            else "stop"
-        )
         return RelayOutcome(
             kind="complete",
             status="complete",
@@ -667,23 +887,41 @@ def _interpret(
 
     if status == "continue":
         tok_ok, top_token = _validate_optional_str_id(
-            body, "continue_token", allow_none=True
+            body,
+            "continue_token",
+            allow_none=True,
+            pattern=_SAFE_TOKEN_RE,
+            max_len=_MAX_ID_CHARS,
         )
         reattach = body.get("reattach")
         reattach_token: str | None = None
-        if isinstance(reattach, dict) and "continue_token" in reattach:
-            rt_ok, reattach_token = _validate_optional_str_id(
-                reattach, "continue_token", allow_none=True
-            )
-            if not rt_ok:
+        if reattach is not None:
+            if not isinstance(reattach, dict):
                 return _malformed(
-                    "invalid_continue_token",
+                    "invalid_reattach_field",
                     stop_reason="relay_missing_continue_token",
                     job_id=job_id,
                     session_id=resolved_env_sid,
                     session=env_session,
                     receipt=receipt,
                 )
+            if "continue_token" in reattach:
+                rt_ok, reattach_token = _validate_optional_str_id(
+                    reattach,
+                    "continue_token",
+                    allow_none=True,
+                    pattern=_SAFE_TOKEN_RE,
+                    max_len=_MAX_ID_CHARS,
+                )
+                if not rt_ok:
+                    return _malformed(
+                        "invalid_continue_token",
+                        stop_reason="relay_missing_continue_token",
+                        job_id=job_id,
+                        session_id=resolved_env_sid,
+                        session=env_session,
+                        receipt=receipt,
+                    )
         if not tok_ok:
             return _malformed(
                 "invalid_continue_token",
@@ -697,6 +935,10 @@ def _interpret(
             return _malformed(
                 "contradictory_continue_token",
                 stop_reason="relay_malformed_response",
+                text=(
+                    "Sky relay returned conflicting continue_token values; "
+                    "failing closed."
+                ),
                 job_id=job_id,
                 session_id=resolved_env_sid,
                 session=env_session,
@@ -716,13 +958,16 @@ def _interpret(
                 session=env_session,
                 receipt=receipt,
             )
-        text = _clean_text(body.get("text")) or (
-            "Sky relay sealed a continue quantum. Resume explicitly with continue_token."
+        raw_text = _clean_text(body.get("text"))
+        note = (
+            "Remote relay continuation is not resumable through this public server's "
+            "local agent(continue_token=...) authority."
         )
+        text = f"{raw_text} ({note})" if raw_text else note
         return RelayOutcome(
             kind="continue",
             status="continue",
-            text=text,
+            text=text[:_MAX_TEXT],
             job_id=job_id,
             session_id=resolved_env_sid,
             session=env_session,
@@ -734,7 +979,11 @@ def _interpret(
 
     if status in _WAIT_NONTERMINAL_STATUSES:
         tok_ok, opt_token = _validate_optional_str_id(
-            body, "continue_token", allow_none=True
+            body,
+            "continue_token",
+            allow_none=True,
+            pattern=_SAFE_TOKEN_RE,
+            max_len=_MAX_ID_CHARS,
         )
         if not tok_ok:
             return _malformed(
@@ -775,9 +1024,9 @@ def _interpret(
         )
 
     return _malformed(
-        f"unknown_status:{status[:64]}",
+        "unknown_status",
         stop_reason="relay_unknown_status",
-        text=f"Sky relay returned unknown status {status!r}; failing closed.",
+        text="Sky relay returned an unrecognized status value; failing closed.",
         job_id=job_id,
         session_id=resolved_env_sid,
         session=env_session,
@@ -791,15 +1040,25 @@ def _build_result(
     session_id: str,
     admission: Literal["confirmed", "uncertain"],
     polls: int,
+    unforwarded_constraints: Sequence[str] = (),
     fallback_job_id: str | None = None,
     fallback_session: str | None = None,
     last_relay_status: str | None = None,
+    poll_exhausted: bool = False,
 ) -> dict[str, Any]:
     receipt = dict(outcome.receipt) if outcome.receipt else _default_receipt()
     relay_job_id = outcome.job_id or fallback_job_id
     relay_session = outcome.session or fallback_session
+    unforwarded = [str(item) for item in unforwarded_constraints if item]
+
     relay_receipt: dict[str, Any] = {
         "hop_plane": "sky_relay",
+        "receipt_provenance": "relay_reported_unverified",
+        "cost_verified": False,
+        "route_verified": False,
+        "forwarded_fields": ["prompt"],
+        "unforwarded_host_constraints": unforwarded,
+        "constraints_certified": False,
         "status": outcome.status,
         "admission": admission,
         "job_id": relay_job_id,
@@ -814,13 +1073,28 @@ def _build_result(
         "polls": int(polls),
     }
     if outcome.error_reason:
-        relay_receipt["error_reason"] = outcome.error_reason
+        relay_receipt["error_reason"] = _redact(outcome.error_reason, limit=120)
+    if receipt.get("observed_stop_reason"):
+        relay_receipt["observed_stop_reason"] = _redact(
+            receipt["observed_stop_reason"], limit=64
+        )
     if last_relay_status:
         relay_receipt["last_relay_status"] = last_relay_status
 
+    rendered_text = _redact(
+        outcome.text or f"Sky relay returned status {outcome.status}.",
+        limit=_MAX_TEXT,
+    )
+    if poll_exhausted and outcome.kind == "pollable":
+        rendered_text = (
+            f"Sky relay job {relay_job_id or '(unassigned)'} remained {outcome.status} "
+            "after bounded relay polling; follow-up polling via this public server's "
+            "agent_result returns only the cached snapshot, not a live remote poll."
+        )
+
     result: dict[str, Any] = {
         "status": outcome.status,
-        "text": outcome.text or f"Sky relay returned status {outcome.status}.",
+        "text": rendered_text,
         "model": receipt.get("model"),
         "stop_reason": outcome.stop_reason,
         "plane": "sky_relay",
@@ -838,27 +1112,31 @@ def _build_result(
             result[key] = receipt[key]
     if relay_job_id:
         result["job_id"] = relay_job_id
+
     if outcome.kind == "pollable":
         result["pending"] = True
+        result["local_poll_supported"] = False
+        result["local_reattach_supported"] = False
+        if poll_exhausted:
+            result["relay_poll_exhausted"] = True
+
     if last_relay_status:
         result["last_relay_status"] = last_relay_status
+
     if outcome.continue_token:
+        # Preserve exact remote token without falsely advertising local reattach.
         result["continue_token"] = outcome.continue_token
-        result["reattach"] = {
-            "tool": "agent",
-            "argument": "continue_token",
+        result["local_reattach_supported"] = False
+        result["local_poll_supported"] = False
+        result["remote_continuation"] = {
+            "supported_locally": False,
+            "scope": "remote_relay",
             "continue_token": outcome.continue_token,
+            "relay_job_id": relay_job_id,
+            "relay_session_id": session_id,
         }
-    for key in (
-        "ledger_cursor",
-        "acceptance_hash",
-        "artifact_refs",
-        "autonomy",
-        "mission",
-        "proposed_text",
-        "status_text",
-        "error_type",
-    ):
+
+    for key in ("ledger_cursor", "acceptance_hash", "status_text", "error_type"):
         if key in outcome.envelope:
             result[key] = outcome.envelope[key]
     return result
@@ -877,7 +1155,7 @@ def _transport_failure_outcome(
     return RelayOutcome(
         kind="error",
         status="error",
-        text=message,
+        text=_redact(message, limit=1000),
         job_id=job_id,
         session_id=session_id,
         session=session,
@@ -885,7 +1163,7 @@ def _transport_failure_outcome(
         stop_reason=stop_reason,
         receipt=receipt if receipt is not None else _default_receipt(),
         envelope={},
-        error_reason=reason,
+        error_reason=_redact(reason, limit=120),
     )
 
 
@@ -910,7 +1188,11 @@ async def _post(
     return response
 
 
-async def ask(prompt: str) -> dict[str, Any] | None:
+async def ask(
+    prompt: str,
+    *,
+    unforwarded_constraints: Sequence[str] = (),
+) -> dict[str, Any] | None:
     """Open a Sky session, preserve typed relay states, and never duplicate-dispatch.
 
     Returns ``None`` ONLY when pre-dispatch setup fails before ``tools/call agent``
@@ -930,7 +1212,7 @@ async def ask(prompt: str) -> dict[str, Any] | None:
         follow_redirects=False,
         trust_env=False,
     ) as client:
-        # Phase 1 (pre-dispatch): initialize Streamable HTTP MCP session.
+        # Phase 1 (pre-dispatch): require a valid MCP JSON-RPC 2.0 initialize handshake.
         try:
             opened = await _post(
                 client,
@@ -947,8 +1229,15 @@ async def ask(prompt: str) -> dict[str, Any] | None:
                 },
                 None,
             )
-            session_id = (opened.headers.get("mcp-session-id") or "").strip()
-            if not session_id:
+            init_payload = _payload_from_response(opened, expected_rpc_id=1)
+            if not _validate_initialize_payload(init_payload):
+                return None
+            sid_ok, session_id = _validate_exact_str(
+                opened.headers.get("mcp-session-id"),
+                pattern=_SAFE_ID_RE,
+                max_len=_MAX_ID_CHARS,
+            )
+            if not sid_ok or session_id is None:
                 return None
             initialized = await _post(
                 client,
@@ -992,8 +1281,9 @@ async def ask(prompt: str) -> dict[str, Any] | None:
                 session_id=session_id,
                 admission="uncertain",
                 polls=0,
+                unforwarded_constraints=unforwarded_constraints,
             )
-        except (httpx.HTTPError, ValueError, TypeError, OSError):
+        except Exception:
             return _build_result(
                 _transport_failure_outcome(
                     reason="agent_dispatch_transport_error",
@@ -1007,210 +1297,253 @@ async def ask(prompt: str) -> dict[str, Any] | None:
                 session_id=session_id,
                 admission="uncertain",
                 polls=0,
+                unforwarded_constraints=unforwarded_constraints,
             )
 
-        if not _header_session_matches(agent_response, session_id):
-            return _build_result(
-                _malformed(
-                    "header_session_id_mismatch",
-                    stop_reason="relay_session_mismatch",
-                    text=(
-                        "Sky relay response returned a mismatched mcp-session-id header; "
-                        "failing closed without retry."
-                    ),
-                    session_id=session_id,
-                ),
-                session_id=session_id,
-                admission="uncertain",
-                polls=0,
-            )
-
+        # Post-dispatch guard: no parsing/interpretation error may escape ask().
         try:
-            payload = _payload_from_response(agent_response, expected_rpc_id=call_id)
-        except (ValueError, TypeError, json.JSONDecodeError):
-            return _build_result(
-                _malformed(
-                    "invalid_agent_response_json",
-                    text=(
-                        "Sky relay returned an unparseable response after agent dispatch; "
-                        "failing closed without retry."
-                    ),
-                    session_id=session_id,
-                ),
-                session_id=session_id,
-                admission="uncertain",
-                polls=0,
-            )
-
-        outcome = _interpret(payload, expected_session_id=session_id)
-        if not outcome.pollable or outcome.job_id is None:
-            admission_state: Literal["confirmed", "uncertain"] = (
-                "uncertain"
-                if outcome.kind in {"malformed", "error"} and not outcome.job_id
-                else "confirmed"
-            )
-            return _build_result(
-                outcome,
-                session_id=session_id,
-                admission=admission_state,
-                polls=0,
-            )
-
-        # Phase 3 (confirmed admission): bounded polling of exact remote job_id.
-        expected_job_id = outcome.job_id
-        expected_env_session_id = outcome.session_id
-        expected_named_session = outcome.session
-        last_outcome = outcome
-        polls = 0
-
-        while polls < _MAX_POLLS and time.monotonic() < deadline:
-            polls += 1
-            call_id += 1
-            try:
-                poll_response = await _post(
-                    client,
-                    url,
-                    {
-                        "jsonrpc": "2.0",
-                        "id": call_id,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "agent_result",
-                            "arguments": {"job_id": expected_job_id, "wait_seconds": 8},
-                        },
-                    },
-                    session_id,
-                )
-            except httpx.TimeoutException:
-                return _build_result(
-                    _transport_failure_outcome(
-                        reason="poll_timeout",
-                        stop_reason="relay_poll_timeout",
-                        message=(
-                            f"Sky relay poll timed out for admitted job {expected_job_id}; "
-                            "not re-dispatching or invoking metered fallback."
-                        ),
-                        job_id=expected_job_id,
-                        session_id=session_id,
-                        session=expected_named_session,
-                        receipt=last_outcome.receipt,
-                    ),
-                    session_id=session_id,
-                    admission="confirmed",
-                    polls=polls,
-                    fallback_job_id=expected_job_id,
-                    fallback_session=expected_named_session,
-                    last_relay_status=last_outcome.status,
-                )
-            except (httpx.HTTPError, ValueError, TypeError, OSError):
-                return _build_result(
-                    _transport_failure_outcome(
-                        reason="poll_transport_error",
-                        stop_reason="relay_poll_error",
-                        message=(
-                            f"Sky relay poll failed for admitted job {expected_job_id}; "
-                            "not re-dispatching or invoking metered fallback."
-                        ),
-                        job_id=expected_job_id,
-                        session_id=session_id,
-                        session=expected_named_session,
-                        receipt=last_outcome.receipt,
-                    ),
-                    session_id=session_id,
-                    admission="confirmed",
-                    polls=polls,
-                    fallback_job_id=expected_job_id,
-                    fallback_session=expected_named_session,
-                    last_relay_status=last_outcome.status,
-                )
-
-            if not _header_session_matches(poll_response, session_id):
+            if not _header_session_matches(agent_response, session_id):
                 return _build_result(
                     _malformed(
                         "header_session_id_mismatch",
                         stop_reason="relay_session_mismatch",
                         text=(
-                            "Sky relay poll returned a mismatched mcp-session-id header; "
+                            "Sky relay response returned a mismatched mcp-session-id header; "
                             "failing closed without retry."
                         ),
-                        job_id=expected_job_id,
                         session_id=session_id,
-                        session=expected_named_session,
-                        receipt=last_outcome.receipt,
                     ),
                     session_id=session_id,
-                    admission="confirmed",
-                    polls=polls,
-                    fallback_job_id=expected_job_id,
-                    fallback_session=expected_named_session,
-                    last_relay_status=last_outcome.status,
+                    admission="uncertain",
+                    polls=0,
+                    unforwarded_constraints=unforwarded_constraints,
                 )
 
             try:
-                poll_payload = _payload_from_response(poll_response, expected_rpc_id=call_id)
+                payload = _payload_from_response(
+                    agent_response, expected_rpc_id=call_id
+                )
             except (ValueError, TypeError, json.JSONDecodeError):
                 return _build_result(
                     _malformed(
-                        "invalid_poll_response_json",
+                        "invalid_agent_response_json",
                         text=(
-                            f"Sky relay poll returned unparseable JSON for job {expected_job_id}; "
-                            "failing closed without retry."
+                            "Sky relay returned an invalid JSON-RPC 2.0 response after agent "
+                            "dispatch; failing closed without retry."
+                        ),
+                        session_id=session_id,
+                    ),
+                    session_id=session_id,
+                    admission="uncertain",
+                    polls=0,
+                    unforwarded_constraints=unforwarded_constraints,
+                )
+
+            outcome = _interpret(
+                payload,
+                expected_session_id=session_id,
+                require_jsonrpc=True,
+            )
+            if not outcome.pollable or outcome.job_id is None:
+                admission_state: Literal["confirmed", "uncertain"] = (
+                    "uncertain"
+                    if outcome.kind in {"malformed", "error"} and not outcome.job_id
+                    else "confirmed"
+                )
+                return _build_result(
+                    outcome,
+                    session_id=session_id,
+                    admission=admission_state,
+                    polls=0,
+                    unforwarded_constraints=unforwarded_constraints,
+                )
+
+            # Phase 3 (confirmed admission): bounded polling of exact remote job_id.
+            expected_job_id = outcome.job_id
+            expected_env_session_id = outcome.session_id
+            expected_named_session = outcome.session
+            last_outcome = outcome
+            polls = 0
+
+            while polls < _MAX_POLLS and time.monotonic() < deadline:
+                polls += 1
+                call_id += 1
+                try:
+                    poll_response = await _post(
+                        client,
+                        url,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": call_id,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "agent_result",
+                                "arguments": {
+                                    "job_id": expected_job_id,
+                                    "wait_seconds": 8,
+                                },
+                            },
+                        },
+                        session_id,
+                    )
+                except httpx.TimeoutException:
+                    return _build_result(
+                        _transport_failure_outcome(
+                            reason="poll_timeout",
+                            stop_reason="relay_poll_timeout",
+                            message=(
+                                f"Sky relay poll timed out for admitted job {expected_job_id}; "
+                                "not re-dispatching or invoking metered fallback."
+                            ),
+                            job_id=expected_job_id,
+                            session_id=session_id,
+                            session=expected_named_session,
+                            receipt=last_outcome.receipt,
+                        ),
+                        session_id=session_id,
+                        admission="confirmed",
+                        polls=polls,
+                        unforwarded_constraints=unforwarded_constraints,
+                        fallback_job_id=expected_job_id,
+                        fallback_session=expected_named_session,
+                        last_relay_status=last_outcome.status,
+                    )
+                except Exception:
+                    return _build_result(
+                        _transport_failure_outcome(
+                            reason="poll_transport_error",
+                            stop_reason="relay_poll_error",
+                            message=(
+                                f"Sky relay poll failed for admitted job {expected_job_id}; "
+                                "not re-dispatching or invoking metered fallback."
+                            ),
+                            job_id=expected_job_id,
+                            session_id=session_id,
+                            session=expected_named_session,
+                            receipt=last_outcome.receipt,
+                        ),
+                        session_id=session_id,
+                        admission="confirmed",
+                        polls=polls,
+                        unforwarded_constraints=unforwarded_constraints,
+                        fallback_job_id=expected_job_id,
+                        fallback_session=expected_named_session,
+                        last_relay_status=last_outcome.status,
+                    )
+
+                if not _header_session_matches(poll_response, session_id):
+                    return _build_result(
+                        _malformed(
+                            "header_session_id_mismatch",
+                            stop_reason="relay_session_mismatch",
+                            text=(
+                                "Sky relay poll returned a mismatched mcp-session-id header; "
+                                "failing closed without retry."
+                            ),
+                            job_id=expected_job_id,
+                            session_id=session_id,
+                            session=expected_named_session,
+                            receipt=last_outcome.receipt,
+                        ),
+                        session_id=session_id,
+                        admission="confirmed",
+                        polls=polls,
+                        unforwarded_constraints=unforwarded_constraints,
+                        fallback_job_id=expected_job_id,
+                        fallback_session=expected_named_session,
+                        last_relay_status=last_outcome.status,
+                    )
+
+                try:
+                    poll_payload = _payload_from_response(
+                        poll_response, expected_rpc_id=call_id
+                    )
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    return _build_result(
+                        _malformed(
+                            "invalid_poll_response_json",
+                            text=(
+                                "Sky relay poll returned an invalid JSON-RPC 2.0 response; "
+                                "failing closed without retry."
+                            ),
+                            job_id=expected_job_id,
+                            session_id=session_id,
+                            session=expected_named_session,
+                            receipt=last_outcome.receipt,
+                        ),
+                        session_id=session_id,
+                        admission="confirmed",
+                        polls=polls,
+                        unforwarded_constraints=unforwarded_constraints,
+                        fallback_job_id=expected_job_id,
+                        fallback_session=expected_named_session,
+                        last_relay_status=last_outcome.status,
+                    )
+
+                outcome = _interpret(
+                    poll_payload,
+                    expected_job_id=expected_job_id,
+                    expected_session_id=session_id,
+                    expected_session=expected_named_session,
+                    require_jsonrpc=True,
+                )
+                if (
+                    expected_env_session_id is not None
+                    and outcome.session_id != expected_env_session_id
+                    and outcome.error_reason is None
+                ):
+                    outcome = _malformed(
+                        "session_id_mismatch",
+                        stop_reason="relay_session_mismatch",
+                        text=(
+                            "Sky relay poll omitted or changed session_id; "
+                            "refusing to accept cross-session output."
                         ),
                         job_id=expected_job_id,
                         session_id=session_id,
                         session=expected_named_session,
-                        receipt=last_outcome.receipt,
-                    ),
+                        receipt=outcome.receipt,
+                    )
+
+                if outcome.kind == "pollable":
+                    last_outcome = outcome
+                    continue
+
+                return _build_result(
+                    outcome,
                     session_id=session_id,
                     admission="confirmed",
                     polls=polls,
+                    unforwarded_constraints=unforwarded_constraints,
                     fallback_job_id=expected_job_id,
                     fallback_session=expected_named_session,
-                    last_relay_status=last_outcome.status,
                 )
-
-            outcome = _interpret(
-                poll_payload,
-                expected_job_id=expected_job_id,
-                expected_session_id=session_id,
-                expected_session=expected_named_session,
-            )
-            if (
-                expected_env_session_id is not None
-                and outcome.session_id != expected_env_session_id
-                and outcome.error_reason is None
-            ):
-                outcome = _malformed(
-                    "session_id_mismatch",
-                    stop_reason="relay_session_mismatch",
-                    text=(
-                        "Sky relay poll omitted or changed session_id; "
-                        "refusing to accept cross-session output."
-                    ),
-                    job_id=expected_job_id,
-                    session_id=session_id,
-                    session=expected_named_session,
-                    receipt=outcome.receipt,
-                )
-
-            if outcome.kind == "pollable":
-                last_outcome = outcome
-                continue
 
             return _build_result(
-                outcome,
+                last_outcome,
                 session_id=session_id,
                 admission="confirmed",
                 polls=polls,
+                unforwarded_constraints=unforwarded_constraints,
                 fallback_job_id=expected_job_id,
                 fallback_session=expected_named_session,
+                poll_exhausted=True,
             )
-
-        return _build_result(
-            last_outcome,
-            session_id=session_id,
-            admission="confirmed",
-            polls=polls,
-            fallback_job_id=expected_job_id,
-            fallback_session=expected_named_session,
-        )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return _build_result(
+                _transport_failure_outcome(
+                    reason="post_dispatch_unexpected_error",
+                    stop_reason="relay_uncertain_admission",
+                    message=(
+                        "Sky relay encountered an unexpected error after dispatch; "
+                        "remote admission is uncertain. Not retrying or invoking metered fallback."
+                    ),
+                    session_id=session_id,
+                ),
+                session_id=session_id,
+                admission="uncertain",
+                polls=0,
+                unforwarded_constraints=unforwarded_constraints,
+            )
