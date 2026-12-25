@@ -1,19 +1,22 @@
-"""Shipped caller contract: text in, no caller-set plane, one CLI retry."""
+"""Shipped caller contract: text in, no caller-set plane, one CLI retry, truthful Sky relay."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from starlette.testclient import TestClient
 
 from unigrok_public import server, sky_relay, xai_api
 from unigrok_public.caller_contract import (
     cli_failure_next,
     intake_caller_prompt,
 )
+from unigrok_public.state import PublicStateStore
 
 
 def test_discover_doors_are_names_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -36,7 +39,7 @@ def test_discover_doors_are_names_only(monkeypatch: pytest.MonkeyPatch) -> None:
             "local": {"configured": False, "ready": False, "models": []},
         }
     )
-    raw = __import__("json").dumps(body)
+    raw = json.dumps(body)
     assert "super-secret-value-not-a-door" not in raw
     assert body["premium_available"] == ["grok_build", "xai"]
 
@@ -132,11 +135,69 @@ async def test_one_cli_runtime_failure_retries_cli_before_api(
     assert result["fallback_reason"] == "cli_retry"
 
 
+def _tool_result(
+    text: str,
+    *,
+    rpc_id: int = 2,
+    is_error: bool = False,
+    structured_content: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
+    if structured_content is not None:
+        result["structuredContent"] = structured_content
+    return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+
+
+class _RelayBody:
+    def __init__(
+        self,
+        payload: dict[str, Any] | str,
+        *,
+        status_code: int = 200,
+        headers: dict[str, str] | None = None,
+        sse: bool = False,
+        raw_text: str | None = None,
+    ) -> None:
+        self._payload = payload
+        self.status_code = status_code
+        self.headers = {"content-type": "text/event-stream" if sse else "application/json"}
+        if headers:
+            self.headers.update(headers)
+        self._sse = sse
+        self._raw_text = raw_text
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            req = httpx.Request("POST", "https://sky.example.test/mcp")
+            resp = httpx.Response(self.status_code, request=req)
+            raise httpx.HTTPStatusError(f"HTTP {self.status_code}", request=req, response=resp)
+
+    def json(self) -> Any:
+        return self._payload
+
+    @property
+    def text(self) -> str:
+        if self._raw_text is not None:
+            return self._raw_text
+        encoded = (
+            self._payload
+            if isinstance(self._payload, str)
+            else json.dumps(self._payload)
+        )
+        if self._sse:
+            return f"event: message\ndata: {encoded}\n\n"
+        return encoded
+
+
 class _RelayHttp:
     """Stand-in for the Sky HTTP client. Records posts and never dials."""
 
     posts: list[dict[str, Any]] = []
     fail = False
+    handler: Any = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         del args
@@ -149,11 +210,15 @@ class _RelayHttp:
         del args
         return False
 
-    async def post(self, url: str, json: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+    async def post(
+        self, url: str, json: dict[str, Any] | None = None, **kwargs: Any
+    ) -> Any:
         message = json or {}
         _RelayHttp.posts.append(
             {"url": url, "json": message, "timeout": self.timeout, **kwargs}
         )
+        if _RelayHttp.handler is not None:
+            return _RelayHttp.handler(message, kwargs)
         if _RelayHttp.fail:
             raise httpx.ConnectError("sky relay unreachable")
         method = message.get("method")
@@ -161,72 +226,54 @@ class _RelayHttp:
             return _RelayBody({}, headers={"mcp-session-id": "session-1"})
         if method == "notifications/initialized":
             return _RelayBody({}, status_code=202)
+        rpc_id = int(message.get("id") or 2)
         name = (message.get("params") or {}).get("name")
         if name == "agent":
             envelope = json_module.dumps(
-                {"status": "continue", "job_id": "job-1", "text": ""}
+                {
+                    "status": "pending",
+                    "job_id": "job-1",
+                    "session_id": "session-1",
+                    "text": "Working on the hosted request.",
+                }
             )
-            return _RelayBody(_tool_result(envelope), sse=True)
+            return _RelayBody(_tool_result(envelope, rpc_id=rpc_id), sse=True)
         if name == "agent_result":
-            return _RelayBody(
-                _tool_result(
-                    "The Sky relay finished this hosted task with a complete answer."
-                ),
-                sse=True,
+            envelope = json_module.dumps(
+                {
+                    "status": "complete",
+                    "job_id": "job-1",
+                    "session_id": "session-1",
+                    "text": "The Sky relay finished this hosted task with a complete answer.",
+                    "model": "grok-4.7",
+                    "stop_reason": "stop",
+                    "resolved_plane": "cli",
+                    "billing_class": "relay",
+                    "cost_usd": 0.0,
+                    "orchestration": {"route": "direct"},
+                }
             )
+            return _RelayBody(_tool_result(envelope, rpc_id=rpc_id), sse=True)
         raise AssertionError(f"unexpected relay call {method} {name}")
-
-
-def _tool_result(text: str) -> dict[str, Any]:
-    return {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "result": {"content": [{"type": "text", "text": text}], "isError": False},
-    }
 
 
 json_module = json
 
 
-class _RelayBody:
-    def __init__(
-        self,
-        payload: dict[str, Any],
-        *,
-        status_code: int = 200,
-        headers: dict[str, str] | None = None,
-        sse: bool = False,
-    ) -> None:
-        self._payload = payload
-        self.status_code = status_code
-        self.headers = {"content-type": "text/event-stream" if sse else "application/json"}
-        if headers:
-            self.headers.update(headers)
-        self._sse = sse
-
-    def raise_for_status(self) -> None:
-        return None
-
-    def json(self) -> dict[str, Any]:
-        return self._payload
-
-    @property
-    def text(self) -> str:
-        encoded = json.dumps(self._payload)
-        if self._sse:
-            return f"event: message\ndata: {encoded}\n"
-        return encoded
-
-
-@pytest.mark.asyncio
-async def test_hosted_sky_relay_is_asked_before_metered_xai(
+def _configure_hosted_env(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Real hosted path. Only the relay HTTP client and the xAI call are stubbed."""
-    api_calls = 0
+    *,
+    relay_url: str | None = "https://sky.example.test/mcp",
+) -> dict[str, int]:
+    """Configure hosted cloudrun execution with stubbed xAI & Sky HTTP only."""
+    counters = {"api_calls": 0}
     monkeypatch.setenv("UNIGROK_RUNTIME", "cloudrun")
     monkeypatch.setenv("UNIGROK_PUBLIC_MCP_URL", "https://mcp.example.test/mcp")
     monkeypatch.delenv("UNIGROK_CALLER_BUDGETS", raising=False)
+    if relay_url is None:
+        monkeypatch.delenv("UNIGROK_RELAY_URL", raising=False)
+    else:
+        monkeypatch.setenv("UNIGROK_RELAY_URL", relay_url)
     monkeypatch.setattr(server, "DIRECT_TALK_ACTIVE", False)
     monkeypatch.setattr(server, "METERED_API_ENABLED", True)
     monkeypatch.setattr(server, "LOCAL_RUNTIME_URL", "")
@@ -247,9 +294,8 @@ async def test_hosted_sky_relay_is_asked_before_metered_xai(
         }
 
     async def fake_api_chat(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        nonlocal api_calls
         del args, kwargs
-        api_calls += 1
+        counters["api_calls"] += 1
         return {
             "text": "The metered API finished this hosted task with a complete answer.",
             "model": "grok-4.7",
@@ -262,54 +308,748 @@ async def test_hosted_sky_relay_is_asked_before_metered_xai(
     monkeypatch.setattr(xai_api, "probe_models", fake_probe)
     monkeypatch.setattr(xai_api, "chat", fake_api_chat)
     monkeypatch.setattr(sky_relay.httpx, "AsyncClient", _RelayHttp)
-
-    async def hosted(prompt: str) -> dict[str, Any]:
-        return await server._run_unified(
-            prompt,
-            model=None,
-            effort=None,
-            plane="api",
-            fallback_policy="same_plane",
-            agentic=False,
-            max_turns=1,
-            allow_web=False,
-            allow_x_search=False,
-            allow_code=False,
-        )
-
     _RelayHttp.posts = []
     _RelayHttp.fail = False
-    api_calls = 0
-    monkeypatch.setenv("UNIGROK_RELAY_URL", "https://sky.example.test/mcp")
-    answered = await hosted("answer from the relay")
-    assert api_calls == 0
-    names = [
-        (post["json"].get("params") or {}).get("name")
+    _RelayHttp.handler = None
+    return counters
+
+
+async def _run_hosted_unified(prompt: str) -> dict[str, Any]:
+    return await server._run_unified(
+        prompt,
+        model=None,
+        effort=None,
+        plane="api",
+        fallback_policy="same_plane",
+        agentic=False,
+        max_turns=1,
+        allow_web=False,
+        allow_x_search=False,
+        allow_code=False,
+    )
+
+
+def _tool_call_names() -> list[str]:
+    return [
+        str((post["json"].get("params") or {}).get("name"))
         for post in _RelayHttp.posts
         if post["json"].get("method") == "tools/call"
     ]
-    assert names == ["agent", "agent_result"]
+
+
+def _make_scripted_handler(
+    agent_replies: list[Any],
+    poll_replies: list[Any] | None = None,
+    *,
+    session_id: str = "session-1",
+    init_exc: Exception | None = None,
+) -> Any:
+    """Build a scripted Streamable HTTP Sky relay stub."""
+    agent_iter = iter(agent_replies)
+    poll_iter = iter(poll_replies or [])
+
+    def _handle(message: dict[str, Any], kwargs: dict[str, Any]) -> Any:
+        del kwargs
+        method = message.get("method")
+        if method == "initialize":
+            if init_exc is not None:
+                raise init_exc
+            return _RelayBody({}, headers={"mcp-session-id": session_id})
+        if method == "notifications/initialized":
+            return _RelayBody({}, status_code=202)
+        rpc_id = int(message.get("id") or 2)
+        name = (message.get("params") or {}).get("name")
+        if name == "agent":
+            step = next(agent_iter)
+        elif name == "agent_result":
+            step = next(poll_iter)
+        else:
+            raise AssertionError(f"unexpected relay tool {name}")
+        if isinstance(step, Exception):
+            raise step
+        if callable(step):
+            return step(rpc_id, message)
+        if isinstance(step, _RelayBody):
+            return step
+        return _RelayBody(_tool_result(json.dumps(step), rpc_id=rpc_id), sse=True)
+
+    return _handle
+
+
+@pytest.mark.asyncio
+async def test_hosted_sky_relay_is_asked_before_metered_xai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real hosted path: matching pending->complete, pre-dispatch fallback when down or unset."""
+    counters = _configure_hosted_env(monkeypatch)
+
+    answered = await _run_hosted_unified("answer from the relay")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent", "agent_result"]
     assert _RelayHttp.posts[0]["timeout"].connect == 3.0
+    assert answered["status"] == "complete"
     assert answered["text"].startswith("The Sky relay finished")
     assert answered["resolved_plane"] == "sky_relay"
     assert answered["billing_class"] == "relay"
+    assert answered["model"] == "grok-4.7"
+    assert answered["cost_usd"] == 0.0
+    assert answered["cost_reported"] is True
+    assert answered["relay_job_id"] == "job-1"
+    assert answered["relay_session_id"] == "session-1"
+    assert answered["relay_receipt"]["upstream_route"] == "direct"
 
+    # Pre-dispatch failure during initialize falls back cleanly to metered xAI.
     _RelayHttp.posts = []
     _RelayHttp.fail = True
-    api_calls = 0
+    counters["api_calls"] = 0
     monkeypatch.setattr(server, "_CATALOG_CACHE", {})
-    fell_through = await hosted("relay is down")
+    fell_through = await _run_hosted_unified("relay is down")
     assert _RelayHttp.posts
-    assert api_calls == 1
+    assert counters["api_calls"] == 1
     assert fell_through["resolved_plane"] == "api"
     assert fell_through["billing_class"] == "metered_api"
 
+    # Unset relay URL skips relay completely and uses metered xAI.
     _RelayHttp.posts = []
     _RelayHttp.fail = False
-    api_calls = 0
+    counters["api_calls"] = 0
     monkeypatch.delenv("UNIGROK_RELAY_URL", raising=False)
     monkeypatch.setattr(server, "_CATALOG_CACHE", {})
-    unset = await hosted("no relay configured")
+    unset = await _run_hosted_unified("no relay configured")
     assert _RelayHttp.posts == []
-    assert api_calls == 1
+    assert counters["api_calls"] == 1
     assert unset["resolved_plane"] == "api"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_preserves_observed_receipt_and_never_fabricates_zero_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching pending->running->verifying->complete preserves non-zero and unreported costs."""
+    counters = _configure_hosted_env(monkeypatch)
+
+    # Case 1: Matching pending -> running -> verifying -> complete with metered receipt.
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-42",
+                "session_id": "session-1",
+                "session": "s-alpha",
+            },
+        ],
+        poll_replies=[
+            {
+                "status": "running",
+                "job_id": "job-42",
+                "session_id": "session-1",
+                "session": "s-alpha",
+            },
+            {
+                "status": "verifying",
+                "job_id": "job-42",
+                "session_id": "session-1",
+                "session": "s-alpha",
+            },
+            {
+                "status": "complete",
+                "job_id": "job-42",
+                "session_id": "session-1",
+                "session": "s-alpha",
+                "text": "Verified relay answer.",
+                "model": "grok-4.7-pro",
+                "stop_reason": "end_turn",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 0.0042,
+                "input_tokens": 120,
+                "output_tokens": 45,
+                "total_tokens": 165,
+                "orchestration": {"route": "hive"},
+            },
+        ],
+    )
+    metered = await _run_hosted_unified("compute with receipt")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent", "agent_result", "agent_result", "agent_result"]
+    assert metered["status"] == "complete"
+    assert metered["text"] == "Verified relay answer."
+    assert metered["model"] == "grok-4.7-pro"
+    assert metered["billing_class"] == "metered_api"
+    assert metered["cost_usd"] == pytest.approx(0.0042)
+    assert metered["cost_reported"] is True
+    assert metered["input_tokens"] == 120
+    assert metered["output_tokens"] == 45
+    assert metered["total_tokens"] == 165
+    assert metered["relay_job_id"] == "job-42"
+    assert metered["relay_session_id"] == "session-1"
+    assert metered["relay_session"] == "s-alpha"
+    assert metered["relay_receipt"]["upstream_plane"] == "api"
+    assert metered["relay_receipt"]["upstream_route"] == "hive"
+    assert metered["relay_receipt"]["polls"] == 3
+
+    # Case 2: Complete envelope without cost_usd/billing_class must NOT fabricate $0.0.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-nocost",
+                "session_id": "session-1",
+                "text": "Complete without cost metadata.",
+            }
+        ],
+    )
+    unreported = await _run_hosted_unified("answer without cost")
+    assert counters["api_calls"] == 0
+    assert unreported["status"] == "complete"
+    assert unreported["cost_usd"] is None
+    assert unreported["cost_reported"] is False
+    assert unreported["billing_class"] == "unknown"
+    assert unreported["relay_receipt"]["cost_usd"] is None
+    assert unreported["relay_receipt"]["cost_reported"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["pending", "running", "verifying"])
+async def test_sky_relay_nonterminal_states_stay_nonterminal_and_keep_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    """Pending/running/verifying preserve nonterminal state, job/session, and never fallback."""
+    counters = _configure_hosted_env(monkeypatch)
+    monkeypatch.setattr(sky_relay, "_MAX_POLLS", 2)
+
+    nonterminal_env = {
+        "status": state,
+        "job_id": f"job-{state}",
+        "session_id": "session-1",
+        "session": "s-1",
+    }
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[nonterminal_env],
+        poll_replies=[nonterminal_env, nonterminal_env],
+    )
+    got = await _run_hosted_unified(f"nonterminal {state}")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent", "agent_result", "agent_result"]
+    assert got["status"] == state
+    assert got["stop_reason"] != "stop"
+    assert got["pending"] is True
+    assert got["relay_job_id"] == f"job-{state}"
+    assert got["relay_session_id"] == "session-1"
+    assert got["relay_session"] == "s-1"
+    assert got["admission"] == "confirmed"
+    assert got["cost_usd"] is None
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_continue_preserves_token_without_poll_or_resend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """status=continue preserves continue_token and never polls agent_result or resends."""
+    counters = _configure_hosted_env(monkeypatch)
+    expected_resume_id = "ctok-abc123def456"
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "continue",
+                "job_id": "job-cont-1",
+                "session_id": "session-1",
+                "continue_token": expected_resume_id,
+                "ledger_cursor": 7,
+                "acceptance_hash": "sha256-acc",
+                "text": "Deadline quantum sealed; resume with continue_token.",
+                "cost_usd": 0.0015,
+                "billing_class": "metered_api",
+                "model": "grok-4.7",
+            }
+        ],
+    )
+    got = await _run_hosted_unified("long task")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert got["status"] == "continue"
+    assert got["stop_reason"] == "Continue"
+    assert got["continue_token"] == expected_resume_id
+    assert got["reattach"] == {
+        "tool": "agent",
+        "argument": "continue_token",
+        "continue_token": expected_resume_id,
+    }
+    assert got["relay_job_id"] == "job-cont-1"
+    assert got["relay_session_id"] == "session-1"
+    assert got["cost_usd"] == pytest.approx(0.0015)
+
+    # Missing continue_token on status=continue fails closed with zero poll/resend/fallback.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {"status": "continue", "job_id": "job-cont-missing", "text": ""},
+        ],
+    )
+    missing = await _run_hosted_unified("continue without token")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert missing["status"] == "error"
+    assert missing["stop_reason"] == "relay_missing_continue_token"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_status",
+    ["escalated", "cancelled", "budget_exhausted", "error", "failed", "lost"],
+)
+async def test_sky_relay_terminal_non_success_states_stay_truthful(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_status: str,
+) -> None:
+    """Escalated/cancelled/budget_exhausted/error/failed/lost never become completed answers."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": terminal_status,
+                "job_id": f"job-{terminal_status}",
+                "session_id": "session-1",
+                "text": f"Mission stopped: {terminal_status}.",
+                "model": "grok-4.7",
+                "cost_usd": 0.002,
+                "billing_class": "metered_api",
+            }
+        ],
+    )
+    got = await _run_hosted_unified(f"trigger {terminal_status}")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert got["status"] == terminal_status
+    assert got["stop_reason"] != "stop"
+    assert got["relay_job_id"] == f"job-{terminal_status}"
+    assert got["cost_usd"] == pytest.approx(0.002)
+    assert got["billing_class"] == "metered_api"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,raw_reply",
+    [
+        ("unknown_status", {"status": "mystery_state", "job_id": "job-u1", "text": "hi"}),
+        ("done_alias", {"status": "done", "job_id": "job-u2", "text": "hi"}),
+        ("empty_status", {"status": "", "job_id": "job-u3", "text": "hi"}),
+        ("non_string_status", {"status": 200, "job_id": "job-u4", "text": "hi"}),
+        ("complete_empty_text", {"status": "complete", "job_id": "job-e1", "text": "   "}),
+        (
+            "complete_contradictory_stop",
+            {"status": "complete", "job_id": "job-e2", "text": "hi", "stop_reason": "cancelled"},
+        ),
+        (
+            "plain_text_unstructured",
+            lambda rpc_id, _m: _RelayBody(
+                _tool_result("The Sky relay finished without a status envelope.", rpc_id=rpc_id),
+                sse=True,
+            ),
+        ),
+        (
+            "json_array",
+            lambda rpc_id, _m: _RelayBody(
+                _tool_result('["complete", "not-an-object"]', rpc_id=rpc_id),
+                sse=True,
+            ),
+        ),
+        (
+            "broken_json_body",
+            lambda _rpc_id, _m: _RelayBody({}, raw_text="{not-valid-json", sse=False),
+        ),
+        (
+            "tool_is_error",
+            lambda rpc_id, _m: _RelayBody(
+                _tool_result(
+                    json.dumps({"status": "complete", "text": "should not trust"}),
+                    rpc_id=rpc_id,
+                    is_error=True,
+                ),
+                sse=True,
+            ),
+        ),
+        (
+            "jsonrpc_error",
+            lambda rpc_id, _m: _RelayBody(
+                {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": "boom"}},
+                sse=True,
+            ),
+        ),
+        (
+            "contradictory_structured_content",
+            lambda rpc_id, _m: _RelayBody(
+                _tool_result(
+                    json.dumps({"status": "complete", "job_id": "job-c1", "text": "ok"}),
+                    rpc_id=rpc_id,
+                    structured_content={"status": "cancelled", "job_id": "job-c1", "text": "ok"},
+                ),
+                sse=True,
+            ),
+        ),
+    ],
+)
+async def test_sky_relay_unknown_and_malformed_responses_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    raw_reply: Any,
+) -> None:
+    """Unknown statuses and malformed envelopes fail closed with zero metered fallback."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(agent_replies=[raw_reply])
+    got = await _run_hosted_unified(f"malformed {label}")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert got["status"] == "error"
+    assert got["stop_reason"] != "stop"
+    assert got["resolved_plane"] == "sky_relay"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_rejects_mismatched_job_or_session_on_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Polled completion with wrong/missing job_id or mismatched session fails closed."""
+    counters = _configure_hosted_env(monkeypatch)
+
+    # Mismatched job_id on poll.
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[{"status": "pending", "job_id": "job-1", "session_id": "session-1"}],
+        poll_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-OTHER",
+                "session_id": "session-1",
+                "text": "wrong job",
+            }
+        ],
+    )
+    bad_job = await _run_hosted_unified("poll wrong job")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent", "agent_result"]
+    assert bad_job["status"] == "error"
+    assert bad_job["stop_reason"] == "relay_job_mismatch"
+    assert bad_job["relay_job_id"] == "job-1"
+
+    # Missing job_id on poll.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[{"status": "pending", "job_id": "job-1", "session_id": "session-1"}],
+        poll_replies=[{"status": "complete", "session_id": "session-1", "text": "missing job id"}],
+    )
+    missing_job = await _run_hosted_unified("poll missing job")
+    assert counters["api_calls"] == 0
+    assert missing_job["status"] == "error"
+    assert missing_job["stop_reason"] == "relay_job_mismatch"
+
+    # Mismatched mcp-session-id HTTP header on poll.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[{"status": "pending", "job_id": "job-1", "session_id": "session-1"}],
+        poll_replies=[
+            lambda rpc_id, _m: _RelayBody(
+                _tool_result(
+                    json.dumps({"status": "complete", "job_id": "job-1", "text": "hijacked"}),
+                    rpc_id=rpc_id,
+                ),
+                headers={"mcp-session-id": "session-OTHER"},
+                sse=True,
+            )
+        ],
+    )
+    bad_hdr = await _run_hosted_unified("poll wrong session header")
+    assert counters["api_calls"] == 0
+    assert bad_hdr["status"] == "error"
+    assert bad_hdr["stop_reason"] == "relay_session_mismatch"
+
+    # Mismatched named session on poll.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {"status": "pending", "job_id": "job-1", "session_id": "session-1", "session": "s-1"}
+        ],
+        poll_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-1",
+                "session_id": "session-1",
+                "session": "s-2",
+                "text": "wrong session",
+            }
+        ],
+    )
+    bad_sess = await _run_hosted_unified("poll wrong named session")
+    assert counters["api_calls"] == 0
+    assert bad_sess["status"] == "error"
+    assert bad_sess["stop_reason"] == "relay_session_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_timeouts_block_duplicate_admission_and_metered_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-dispatch ConnectError may fall back; post-dispatch ReadTimeout must never duplicate."""
+    counters = _configure_hosted_env(monkeypatch)
+
+    # 1. Pre-dispatch ConnectError on agent dispatch -> allowed fallback to metered xAI.
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[httpx.ConnectError("connection refused before transmit")],
+    )
+    pre = await _run_hosted_unified("pre-dispatch connect fail")
+    assert counters["api_calls"] == 1
+    assert pre["resolved_plane"] == "api"
+
+    # 2. Uncertain admission ReadTimeout on tools/call agent -> NO retry, NO xAI fallback.
+    _RelayHttp.posts = []
+    counters["api_calls"] = 0
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[httpx.ReadTimeout("timed out after request was sent")],
+    )
+    uncertain = await _run_hosted_unified("uncertain admission timeout")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent"]
+    assert uncertain["status"] == "error"
+    assert uncertain["stop_reason"] == "relay_timeout"
+    assert uncertain["admission"] == "uncertain"
+    assert uncertain["cost_usd"] is None
+
+    # 3. Confirmed admission ReadTimeout during agent_result poll -> NO duplicate agent, NO xAI.
+    _RelayHttp.posts = []
+    counters["api_calls"] = 0
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[{"status": "pending", "job_id": "job-timeout-1", "session_id": "session-1"}],
+        poll_replies=[httpx.ReadTimeout("poll timed out")],
+    )
+    poll_to = await _run_hosted_unified("post-admission poll timeout")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent", "agent_result"]
+    assert poll_to["status"] == "error"
+    assert poll_to["stop_reason"] == "relay_poll_timeout"
+    assert poll_to["admission"] == "confirmed"
+    assert poll_to["relay_job_id"] == "job-timeout-1"
+    assert poll_to["relay_session_id"] == "session-1"
+    assert poll_to["last_relay_status"] == "pending"
+
+
+def _parse_mcp_sse_or_json(response: Any) -> dict[str, Any]:
+    ct = response.headers.get("content-type", "")
+    if "text/event-stream" in ct:
+        data_lines = [
+            line[5:].strip()
+            for line in response.text.splitlines()
+            if line.startswith("data:") and line[5:].strip()
+        ]
+        assert data_lines, f"expected SSE data lines, got {response.text!r}"
+        return json.loads(data_lines[-1])
+    return response.json()
+
+
+def _call_public_mcp_agent(
+    client: TestClient,
+    headers: dict[str, str],
+    session_id: str,
+    rpc_id: int,
+    task: str,
+) -> dict[str, Any]:
+    resp = client.post(
+        "/mcp",
+        headers={**headers, "mcp-session-id": session_id},
+        json={
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "tools/call",
+            "params": {"name": "agent", "arguments": {"task": task}},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    rpc = _parse_mcp_sse_or_json(resp)
+    assert "result" in rpc, rpc
+    result = rpc["result"]
+    assert result.get("isError") is not True, result
+    if isinstance(result.get("structuredContent"), dict):
+        return result["structuredContent"]
+    text = result["content"][0]["text"]
+    return json.loads(text)
+
+
+def test_public_mcp_agent_entrypoint_sky_relay_truth_and_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify through the real public MCP /mcp Streamable HTTP entry point (zero live calls)."""
+    counters = _configure_hosted_env(monkeypatch)
+    monkeypatch.setattr(server, "AUTONOMY_ENABLED", False)
+    monkeypatch.setattr(server, "MISSION_V2_ENABLED", False)
+    monkeypatch.setattr(server, "SHADOW_DONE_VOTE", False)
+    monkeypatch.setattr(server, "CHAT_MEMORY_ALWAYS", False)
+    monkeypatch.setattr(sky_relay, "_MAX_POLLS", 2)
+
+    isolated_store = PublicStateStore(tmp_path / "mcp-state.sqlite3")
+    monkeypatch.setattr(server, "STATE", isolated_store)
+    # Give this test its own FastMCP StreamableHTTPSessionManager instance so
+    # later tests using server.mcp.streamable_http_app() can start cleanly.
+    monkeypatch.setattr(server.mcp, "_session_manager", None)
+
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "Host": "127.0.0.1:4765",
+        "Origin": "http://127.0.0.1:4765",
+    }
+
+    with TestClient(server.mcp.streamable_http_app()) as client:
+        init_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "contract-test", "version": "1"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200, init_resp.text
+        mcp_sid = init_resp.headers["mcp-session-id"]
+        notif_resp = client.post(
+            "/mcp",
+            headers={**headers, "mcp-session-id": mcp_sid},
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert notif_resp.status_code in (200, 202), notif_resp.text
+
+        # 1. Matching pending -> complete with observed metered receipt & route.
+        _RelayHttp.posts = []
+        _RelayHttp.handler = _make_scripted_handler(
+            agent_replies=[{"status": "pending", "job_id": "sky-job-1", "session_id": "session-1"}],
+            poll_replies=[
+                {
+                    "status": "complete",
+                    "job_id": "sky-job-1",
+                    "session_id": "session-1",
+                    "text": "Hosted MCP entry point completed via Sky relay.",
+                    "model": "grok-4.7",
+                    "stop_reason": "stop",
+                    "resolved_plane": "api",
+                    "billing_class": "metered_api",
+                    "cost_usd": 0.0042,
+                    "orchestration": {"route": "direct"},
+                }
+            ],
+        )
+        ok_body = _call_public_mcp_agent(
+            client, headers, mcp_sid, 10, "answer from the hosted relay"
+        )
+        assert counters["api_calls"] == 0
+        assert _tool_call_names() == ["agent", "agent_result"]
+        assert ok_body["status"] == "complete"
+        assert ok_body["resolved_plane"] == "sky_relay"
+        assert ok_body["model"] == "grok-4.7"
+        assert ok_body["billing_class"] == "metered_api"
+        assert ok_body["cost_usd"] == pytest.approx(0.0042)
+        assert ok_body["relay_job_id"] == "sky-job-1"
+        assert ok_body["relay_session_id"] == "session-1"
+        assert ok_body["relay_receipt"]["upstream_route"] == "direct"
+
+        # 2. Direct complete with model=None and unreported cost does not crash or fake $0.
+        _RelayHttp.posts = []
+        _RelayHttp.handler = _make_scripted_handler(
+            agent_replies=[
+                {
+                    "status": "complete",
+                    "job_id": "sky-job-nomodel",
+                    "session_id": "session-1",
+                    "text": "Completed without model or cost fields.",
+                }
+            ],
+        )
+        no_model = _call_public_mcp_agent(
+            client, headers, mcp_sid, 11, "report null model handling"
+        )
+        assert counters["api_calls"] == 0
+        assert no_model["status"] == "complete"
+        assert no_model["model"] is None
+        assert no_model["cost_usd"] is None
+        assert no_model["cost_reported"] is False
+        assert no_model["billing_class"] == "unknown"
+
+        # 3. status=continue preserves continue_token with zero poll/resend/xAI.
+        expected_mcp_resume = "tok-mcp-999"
+        _RelayHttp.posts = []
+        _RelayHttp.handler = _make_scripted_handler(
+            agent_replies=[
+                {
+                    "status": "continue",
+                    "job_id": "sky-job-cont",
+                    "session_id": "session-1",
+                    "continue_token": expected_mcp_resume,
+                    "text": "Continue required.",
+                }
+            ],
+        )
+        cont_body = _call_public_mcp_agent(
+            client, headers, mcp_sid, 12, "continue hosted mission turn"
+        )
+        assert counters["api_calls"] == 0
+        assert _tool_call_names() == ["agent"]
+        assert cont_body["status"] == "continue"
+        assert cont_body["continue_token"] == expected_mcp_resume
+        assert cont_body["stop_reason"] == "Continue"
+        assert cont_body["relay_job_id"] == "sky-job-cont"
+
+        # 4. Terminal states stay truthful through public MCP entry point.
+        for idx, term in enumerate(("escalated", "cancelled", "budget_exhausted"), start=13):
+            _RelayHttp.posts = []
+            _RelayHttp.handler = _make_scripted_handler(
+                agent_replies=[
+                    {
+                        "status": term,
+                        "job_id": f"sky-{term}",
+                        "session_id": "session-1",
+                        "text": f"Stopped with {term}.",
+                    }
+                ],
+            )
+            term_body = _call_public_mcp_agent(
+                client, headers, mcp_sid, idx, f"report {term} relay outcome"
+            )
+            assert counters["api_calls"] == 0
+            assert _tool_call_names() == ["agent"]
+            assert term_body["status"] == term
+            assert term_body["stop_reason"] != "stop"
+
+        # 5. Uncertain admission timeout via public MCP entry point -> zero duplicate dispatch/xAI.
+        _RelayHttp.posts = []
+        _RelayHttp.handler = _make_scripted_handler(
+            agent_replies=[httpx.ReadTimeout("timeout after dispatch")],
+        )
+        to_body = _call_public_mcp_agent(
+            client, headers, mcp_sid, 20, "report timeout relay outcome"
+        )
+        assert counters["api_calls"] == 0
+        assert _tool_call_names() == ["agent"]
+        assert to_body["status"] == "error"
+        assert to_body["stop_reason"] == "relay_timeout"
+        assert to_body["admission"] == "uncertain"
+
+        # 6. Pure Q&A short-circuit through /mcp also stays truthful on nonterminal running.
+        qa_running = {"status": "running", "job_id": "sky-qa-run", "session_id": "session-1"}
+        _RelayHttp.posts = []
+        _RelayHttp.handler = _make_scripted_handler(
+            agent_replies=[qa_running],
+            poll_replies=[qa_running, qa_running],
+        )
+        qa_body = _call_public_mcp_agent(
+            client, headers, mcp_sid, 21, "what is the hosted relay state?"
+        )
+        assert counters["api_calls"] == 0
+        assert _tool_call_names() == ["agent", "agent_result", "agent_result"]
+        assert qa_body["status"] == "running"
+        assert qa_body["stop_reason"] != "stop"
+        assert qa_body["relay_job_id"] == "sky-qa-run"
+        assert qa_body["relay_session_id"] == "session-1"

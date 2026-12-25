@@ -2409,9 +2409,11 @@ def _api_ids(catalogs: dict[str, Any]) -> list[str]:
 
 
 def _lead_model(
-    catalogs: dict[str, Any], target: Literal["cli", "api", "local"]
+    catalogs: dict[str, Any], target: Literal["cli", "api", "local"] | str
 ) -> str | None:
     """Keep the live subscription default as lead across planes when it is shared."""
+    if target not in catalogs:
+        return None
     if target == "local":
         local_cat = catalogs.get("local") or {}
         router_models = [
@@ -3769,6 +3771,11 @@ async def _run_unified(
 
     async def _call_with_recovery(target: Literal["cli", "api"]) -> dict[str, Any]:
         initial = await _call(target, prompt)
+        initial_status = str(initial.get("status") or "complete").strip().casefold()
+        # Non-complete outcomes and Sky relay responses never trigger a duplicate
+        # remote dispatch or non-answer retry loop.
+        if initial_status != "complete" or initial.get("plane") == "sky_relay":
+            return initial
         # Non-answer detection guards every prose-producing path, fast or agentic;
         # only bounded internal JSON votes opt out (a malformed vote just drops).
         if not nonanswer_recovery or not is_nonanswer_completion(
@@ -4385,7 +4392,7 @@ async def _seal_autonomy_done(
 
 def _durable_store_status(payload: dict[str, Any]) -> str:
     status = str(payload.get("status") or "").strip().casefold()
-    if status == "error":
+    if status in {"error", "failed", "cancelled", "budget_exhausted", "escalated", "lost"}:
         return JOB_ERROR
     if status not in {"", "complete"}:
         return JOB_NEEDS_CONTINUATION
@@ -4504,7 +4511,10 @@ async def _run_durable_job(
             result.setdefault("status", "complete")
             result.setdefault("job_id", job_id)
             result.setdefault("job_kind", kind)
-            await _record_job_telemetry(result, operational_success=True)
+            result_status = str(result.get("status") or "complete").strip().casefold()
+            await _record_job_telemetry(
+                result, operational_success=(result_status == "complete")
+            )
             result = _apply_job_enrichment(job_id, result)
         # Persist result before treating the job as terminal for pollers.
         with contextlib.suppress(Exception):
@@ -5425,13 +5435,26 @@ async def _execute_team_turn(
             if router_attempts:
                 raise _with_incurred_usage(exc, router_attempts) from exc
             raise
+        relay_receipt = result.get("relay_receipt")
+        upstream_route = (
+            relay_receipt.get("upstream_route")
+            if isinstance(relay_receipt, dict)
+            else None
+        )
         result["orchestration"] = {
             "lead": result.get("model") or _lead_model(catalogs, result["resolved_plane"]),
-            "route": "direct",
+            "route": (
+                upstream_route
+                or ("sky_relay" if result["resolved_plane"] == "sky_relay" else "direct")
+            ),
             "specialist_model": None,
             "brief_authored_by_lead": False,
         }
-    if depth == "deep" and needs_final_polish(str(result.get("text") or "")):
+    if (
+        depth == "deep"
+        and str(result.get("status") or "complete").strip().casefold() == "complete"
+        and needs_final_polish(str(result.get("text") or ""))
+    ):
         # One cleanup loop: strip deliberation residue while keeping the answer.
         # Polish is optional — if it fails outright, keep the unpolished answer.
         polish_failure: dict[str, Any] | None = None
@@ -5504,7 +5527,11 @@ async def _execute_team_turn(
                 }
             )
     router_cost = float(routing.get("router_cost_usd") or 0.0)
-    result["cost_usd"] = float(result.get("cost_usd") or 0.0) + router_cost
+    if result.get("cost_usd") is None and result.get("resolved_plane") == "sky_relay":
+        if router_cost > 0.0:
+            result["local_router_cost_usd"] = router_cost
+    else:
+        result["cost_usd"] = float(result.get("cost_usd") or 0.0) + router_cost
     router_usage_totals = _usage_totals(router_attempts)
     result_usage = _normalized_usage(result)
     for key in _USAGE_INT_FIELDS:
@@ -6060,12 +6087,13 @@ async def agent(
                 system_context=system_context,
             )
             if isinstance(reply, dict):
-                body = str(reply.get("text") or "").strip()
-                if body:
-                    reply["text"] = cream_first_layout(body)
+                reply.setdefault("status", "complete")
+                if str(reply.get("status") or "").strip().casefold() == "complete":
+                    body = str(reply.get("text") or "").strip()
+                    if body:
+                        reply["text"] = cream_first_layout(body)
                 reply["chat_short_circuit"] = True
                 reply["route_hint"] = "pure_qa_chat"
-                reply.setdefault("status", "complete")
                 reply.setdefault("harness", "unigrok_public_v1")
             return reply
 
@@ -6590,10 +6618,11 @@ async def agent(
         # Soft-continue markers + cream-first host text (ranks 4–5).
         from .host_ux import apply_soft_continue_markers, cream_first_layout
 
-        result = apply_soft_continue_markers(result)
-        body = str(result.get("text") or "").strip()
-        if body:
-            result["text"] = cream_first_layout(body)
+        if result["status"] == "complete":
+            result = apply_soft_continue_markers(result)
+            body = str(result.get("text") or "").strip()
+            if body:
+                result["text"] = cream_first_layout(body)
         shadow_done: dict[str, Any] | None = None
         if SHADOW_DONE_VOTE and result["status"] == "complete":
             shadow_done = await _shadow_done_vote(prompt, str(result.get("text") or ""))
@@ -6609,11 +6638,26 @@ async def agent(
                     str(result.get("stop_reason") or "").casefold(),
                 )
                 turn_success = bool(
-                    normalized_stop in {"", "endturn", "stop"}
+                    result.get("status") == "complete"
+                    and normalized_stop in {"", "endturn", "stop"}
                     and not is_nonanswer_completion(result.get("text"), prompt=prompt)
                 )
             except Exception:
                 turn_success = None
+            telemetry_meta: dict[str, Any] = {
+                "depth": resolved_depth,
+                "depth_requested": depth,
+                "fallback_occurred": bool(result.get("fallback_occurred")),
+                "completion_recovery": bool(result.get("completion_recovery")),
+                "router_model": result.get("orchestration", {}).get("router_model"),
+                "specialist_model": result.get("orchestration", {}).get(
+                    "specialist_model"
+                ),
+                "shadow_done_vote": shadow_done,
+                "acceptance_hash": accept_digest,
+            }
+            if isinstance(result.get("relay_receipt"), dict):
+                telemetry_meta["relay_receipt"] = result["relay_receipt"]
             telemetry_id = await STATE.save_telemetry(
                 {
                 "caller": caller,
@@ -6629,18 +6673,7 @@ async def agent(
                 "cost_usd": result.get("cost_usd"),
                 "fallback_reason": result.get("fallback_reason"),
                 "stop_reason": result.get("stop_reason"),
-                "metadata": {
-                    "depth": resolved_depth,
-                    "depth_requested": depth,
-                    "fallback_occurred": bool(result.get("fallback_occurred")),
-                    "completion_recovery": bool(result.get("completion_recovery")),
-                    "router_model": result.get("orchestration", {}).get("router_model"),
-                    "specialist_model": result.get("orchestration", {}).get(
-                        "specialist_model"
-                    ),
-                    "shadow_done_vote": shadow_done,
-                    "acceptance_hash": accept_digest,
-                },
+                "metadata": telemetry_meta,
                 }
             )
         result["telemetry_id"] = telemetry_id
@@ -6658,7 +6691,9 @@ async def agent(
         )
         mission_truth: dict[str, Any] | None = None
         mission_result_may_mirror = False
-        if AUTONOMY_ENABLED:
+        if AUTONOMY_ENABLED and not (
+            result.get("plane") == "sky_relay" and result.get("status") != "complete"
+        ):
             result = await _seal_autonomy_done(
                 job_id,
                 acceptance_text=acceptance_text,
