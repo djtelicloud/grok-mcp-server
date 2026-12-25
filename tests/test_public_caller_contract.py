@@ -1792,3 +1792,408 @@ async def test_sky_relay_enforces_metered_policy_budgets_and_constraints_before_
     assert _RelayHttp.posts == []
     assert counters["api_calls"] == 1
     assert direct_api["resolved_plane"] == "api"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_preserves_metered_cost_when_final_snapshot_omits_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pending($2.00 metered_api) -> complete(no cost) preserves $2.00 and flags uncertainty."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-omit-final",
+                "session_id": "session-1",
+                "text": "Working on metered upstream call.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-omit-final",
+                "session_id": "session-1",
+                "text": "Finished without echoing final cost.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "api",
+            }
+        ],
+    )
+    got = await _run_hosted_unified("preserve cost when final snapshot omits it")
+    assert counters["api_calls"] == 0
+    assert _tool_call_names() == ["agent", "agent_result"]
+    assert got["status"] == "complete"
+    assert got["cost_usd"] == pytest.approx(2.0)
+    assert got["observed_cost_lower_bound_usd"] == pytest.approx(2.0)
+    assert got["cost_reported"] is True
+    assert got["cost_uncertain"] is True
+    assert got["billing_class"] == "metered_api"
+    receipt = got["relay_receipt"]
+    assert receipt["cost_usd"] == pytest.approx(2.0)
+    assert receipt["observed_cost_lower_bound_usd"] == pytest.approx(2.0)
+    assert receipt["cost_missing_on_final_snapshot"] is True
+    assert receipt["cost_accounting_mode"] == "cumulative_job_snapshot"
+    assert receipt["receipt_conflicts"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,final_snapshot,expected_conflicts",
+    [
+        (
+            "metered_to_zero_subscription_cli",
+            {
+                "status": "complete",
+                "job_id": "job-conflict-1",
+                "session_id": "session-1",
+                "text": "Claiming free cli after metered poll.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "cli",
+                "billing_class": "subscription",
+                "cost_usd": 0.0,
+            },
+            ["cost_regression", "billing_regression", "plane_conflict"],
+        ),
+        (
+            "cumulative_cost_regression_to_lower_metered",
+            {
+                "status": "complete",
+                "job_id": "job-conflict-2",
+                "session_id": "session-1",
+                "text": "Claiming lower cumulative cost.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 1.0,
+            },
+            ["cost_regression"],
+        ),
+    ],
+)
+async def test_sky_relay_fails_closed_on_cross_poll_receipt_regression(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    final_snapshot: dict[str, Any],
+    expected_conflicts: list[str],
+) -> None:
+    """Lower cost or metered->free/cli contradiction fails closed while keeping $2.00 spend."""
+    counters = _configure_hosted_env(monkeypatch)
+    job_id = str(final_snapshot["job_id"])
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": job_id,
+                "session_id": "session-1",
+                "text": "Metered step running.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[final_snapshot],
+    )
+    got = await _run_hosted_unified(f"cross poll regression {label}")
+    assert counters["api_calls"] == 0
+    assert got["status"] == "error"
+    assert got["stop_reason"] == "relay_receipt_conflict"
+    assert got["cost_usd"] == pytest.approx(2.0)
+    assert got["observed_cost_lower_bound_usd"] == pytest.approx(2.0)
+    assert got["cost_reported"] is True
+    assert got["cost_uncertain"] is True
+    assert got["billing_class"] == "metered_api"
+    for code in expected_conflicts:
+        assert code in got["relay_receipt"]["receipt_conflicts"]
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_preserves_prior_spend_on_wrong_job_and_poll_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wrong job_id or poll ReadTimeout fails closed and preserves earlier $2.00 spend."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-spend-keep-1",
+                "session_id": "session-1",
+                "text": "Metered work admitted.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-OTHER",
+                "session_id": "session-1",
+                "text": "Wrong job output.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 99.0,
+            }
+        ],
+    )
+    wrong_job = await _run_hosted_unified("wrong job after metered pending")
+    assert counters["api_calls"] == 0
+    assert wrong_job["status"] == "error"
+    assert wrong_job["stop_reason"] == "relay_job_mismatch"
+    assert wrong_job["cost_usd"] == pytest.approx(2.0)
+    assert wrong_job["observed_cost_lower_bound_usd"] == pytest.approx(2.0)
+    assert wrong_job["cost_uncertain"] is True
+    assert wrong_job["billing_class"] == "metered_api"
+
+    # Poll ReadTimeout after $2.00 pending also preserves $2.00 lower bound.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-spend-keep-2",
+                "session_id": "session-1",
+                "text": "Metered work admitted.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[httpx.ReadTimeout("relay poll timed out")],
+    )
+    timed_out = await _run_hosted_unified("poll timeout after metered pending")
+    assert counters["api_calls"] == 0
+    assert timed_out["status"] == "error"
+    assert timed_out["stop_reason"] == "relay_poll_timeout"
+    assert timed_out["cost_usd"] == pytest.approx(2.0)
+    assert timed_out["observed_cost_lower_bound_usd"] == pytest.approx(2.0)
+    assert timed_out["cost_uncertain"] is True
+    assert timed_out["billing_class"] == "metered_api"
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_cumulative_snapshot_monotonic_without_double_counting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated totals do not double-count; increasing cumulative totals advance cleanly."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-repeat-total",
+                "session_id": "session-1",
+                "text": "Step 1.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[
+            {
+                "status": "running",
+                "job_id": "job-repeat-total",
+                "session_id": "session-1",
+                "text": "Step 2.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            },
+            {
+                "status": "complete",
+                "job_id": "job-repeat-total",
+                "session_id": "session-1",
+                "text": "Repeated cumulative total done.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            },
+        ],
+    )
+    repeated = await _run_hosted_unified("repeated cumulative cost total")
+    assert counters["api_calls"] == 0
+    assert repeated["status"] == "complete"
+    assert repeated["cost_usd"] == pytest.approx(2.0)
+    assert repeated["observed_cost_lower_bound_usd"] == pytest.approx(2.0)
+    assert repeated["cost_uncertain"] is False
+    assert repeated["relay_receipt"]["cost_missing_on_final_snapshot"] is False
+    assert repeated["relay_receipt"]["receipt_conflicts"] == []
+
+    # Increasing cumulative receipts advance cleanly to the final total.
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-growing-total",
+                "session_id": "session-1",
+                "text": "Step 1.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[
+            {
+                "status": "running",
+                "job_id": "job-growing-total",
+                "session_id": "session-1",
+                "text": "Step 2.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.75,
+            },
+            {
+                "status": "complete",
+                "job_id": "job-growing-total",
+                "session_id": "session-1",
+                "text": "Growing cumulative total done.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 3.5,
+            },
+        ],
+    )
+    growing = await _run_hosted_unified("increasing cumulative cost total")
+    assert counters["api_calls"] == 0
+    assert growing["status"] == "complete"
+    assert growing["cost_usd"] == pytest.approx(3.5)
+    assert growing["observed_cost_lower_bound_usd"] == pytest.approx(3.5)
+    assert growing["cost_uncertain"] is False
+    assert growing["relay_receipt"]["receipt_conflicts"] == []
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_persists_observed_spend_into_caller_budget_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Public agent() records preserved cross-poll spend and blocks over-budget follow-ups."""
+    counters = _configure_hosted_env(monkeypatch)
+    monkeypatch.setattr(server, "AUTONOMY_ENABLED", False)
+    monkeypatch.setattr(server, "MISSION_V2_ENABLED", False)
+    monkeypatch.setattr(server, "SHADOW_DONE_VOTE", False)
+    monkeypatch.setattr(server, "CHAT_MEMORY_ALWAYS", False)
+
+    issuer = "https://auth.example.test"
+    monkeypatch.setenv("UNIGROK_OAUTH_AUTHORIZATION_SERVERS", issuer)
+    principal = (
+        "oauth:"
+        f"{quote(issuer, safe='-._~')}:"
+        f"{quote('user:budget-ledger-1', safe='-._~')}"
+    )
+    ledger_caller = identity.principal_label(principal)
+    assert ledger_caller
+
+    # Case 1: $2.00 budget exhausted by pending($2.00) -> complete(missing cost).
+    store_one = PublicStateStore(tmp_path / "ledger-exhausted.sqlite3")
+    monkeypatch.setattr(server, "STATE", store_one)
+    monkeypatch.setenv("UNIGROK_CALLER_BUDGETS", json.dumps({principal: 2.0}))
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-ledger-1",
+                "session_id": "session-1",
+                "text": "Working on metered task.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-ledger-1",
+                "session_id": "session-1",
+                "text": "Completed without repeating cost.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "api",
+            }
+        ],
+    )
+    token = identity.set_active_principal(principal)
+    try:
+        first = await server.agent(task="answer from the hosted relay")
+        assert first["status"] == "complete"
+        assert first["cost_usd"] == pytest.approx(2.0)
+        assert first["cost_uncertain"] is True
+        recorded = await store_one.get_caller_cost_today(ledger_caller)
+        assert recorded == pytest.approx(2.0)
+
+        # Second call for the same principal must be blocked pre-dispatch.
+        _RelayHttp.posts = []
+        second = await server.agent(task="answer from the hosted relay again")
+        assert second["status"] == "error"
+        assert second["error_type"] == "CallerBudgetExceeded"
+        assert _RelayHttp.posts == []
+        assert counters["api_calls"] == 0
+    finally:
+        identity.reset_active_principal(token)
+
+    # Case 2: $5.00 budget still records $2.00 telemetry when a later poll mismatches job_id.
+    store_two = PublicStateStore(tmp_path / "ledger-mismatch.sqlite3")
+    monkeypatch.setattr(server, "STATE", store_two)
+    monkeypatch.setenv("UNIGROK_CALLER_BUDGETS", json.dumps({principal: 5.0}))
+    _RelayHttp.posts = []
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "pending",
+                "job_id": "job-ledger-2",
+                "session_id": "session-1",
+                "text": "Metered job admitted.",
+                "model": "grok-4.7",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 2.0,
+            }
+        ],
+        poll_replies=[
+            {
+                "status": "complete",
+                "job_id": "job-WRONG",
+                "session_id": "session-1",
+                "text": "Wrong job output.",
+                "model": "grok-4.7",
+                "stop_reason": "stop",
+                "resolved_plane": "api",
+                "billing_class": "metered_api",
+                "cost_usd": 99.0,
+            }
+        ],
+    )
+    token = identity.set_active_principal(principal)
+    try:
+        failed = await server.agent(task="answer from the hosted relay mismatch")
+        assert failed["status"] == "error"
+        assert failed["stop_reason"] == "relay_job_mismatch"
+        assert failed["cost_usd"] == pytest.approx(2.0)
+        recorded_after_err = await store_two.get_caller_cost_today(ledger_caller)
+        assert recorded_after_err == pytest.approx(2.0)
+        assert counters["api_calls"] == 0
+    finally:
+        identity.reset_active_principal(token)

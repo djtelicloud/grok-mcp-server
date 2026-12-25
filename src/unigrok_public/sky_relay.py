@@ -27,6 +27,7 @@ _MAX_TEXT = 100_000
 _MAX_ID_CHARS = 256
 _MAX_REPORTED_COST_USD = 1_000_000.0
 _MAX_LEDGER_CURSOR = 1_000_000_000
+_COST_ACCOUNTING_MODE = "cumulative_job_snapshot"
 
 _POLLABLE_NONTERMINAL_STATUSES: frozenset[str] = frozenset(
     {"pending", "running", "verifying", "queued"}
@@ -1132,6 +1133,177 @@ def _interpret(
     )
 
 
+_UNTRUSTED_RECEIPT_STOPS: frozenset[str] = frozenset(
+    {
+        "relay_job_mismatch",
+        "relay_session_mismatch",
+        "relay_invalid_receipt",
+        "relay_rpc_error",
+        "relay_tool_error",
+    }
+)
+
+
+def _has_validated_snapshot_receipt(outcome: RelayOutcome) -> bool:
+    if outcome.kind == "error" or outcome.stop_reason in _UNTRUSTED_RECEIPT_STOPS:
+        return False
+    receipt = outcome.receipt
+    return bool(
+        receipt.get("cost_reported")
+        or receipt.get("billing_class") not in (None, "unknown")
+        or receipt.get("upstream_plane")
+        or receipt.get("model")
+    )
+
+
+@dataclass
+class _RelayReceiptLedger:
+    """Monotonic cumulative-snapshot receipt tracker across polls for one Sky job.
+
+    Each valid same-session, same-job snapshot reports the cumulative job-to-date
+    total (not an incremental per-poll delta), so repeated identical totals never
+    double-count while missing, lower, contradictory, mismatched, or timed-out
+    later snapshots never erase previously observed spend.
+    """
+
+    max_cost_usd: float | None = None
+    ever_metered: bool = False
+    observed_planes: list[str] = field(default_factory=list)
+    observed_billing_classes: list[str] = field(default_factory=list)
+    latest_model: str | None = None
+    latest_plane: str | None = None
+    latest_route: str | None = None
+    latest_billing_class: str = "unknown"
+    max_tokens: dict[str, int] = field(default_factory=dict)
+    conflicts: list[str] = field(default_factory=list)
+    cost_uncertain: bool = False
+    cost_missing_on_final_snapshot: bool = False
+
+    def _record_conflict(self, code: str, new_conflicts: list[str]) -> None:
+        if code not in new_conflicts:
+            new_conflicts.append(code)
+        if code not in self.conflicts:
+            self.conflicts.append(code)
+
+    def observe_valid_snapshot(
+        self,
+        receipt: dict[str, Any],
+        *,
+        is_final: bool,
+    ) -> list[str]:
+        """Merge a validated same-job snapshot monotonically; return any new conflicts."""
+        new_conflicts: list[str] = []
+        in_cost = receipt.get("cost_usd")
+        in_reported = bool(receipt.get("cost_reported")) and in_cost is not None
+        in_billing = str(receipt.get("billing_class") or "unknown")
+        in_plane_raw = receipt.get("upstream_plane")
+        in_canon_plane = (
+            _canonical_plane(in_plane_raw)
+            if isinstance(in_plane_raw, str) and in_plane_raw
+            else None
+        )
+        in_model = receipt.get("model")
+        in_route = receipt.get("upstream_route")
+
+        # 1. Cumulative cost monotonicity (never decrease or erase known spend).
+        if in_reported and isinstance(in_cost, (int, float)):
+            cost_val = float(in_cost)
+            if self.max_cost_usd is not None and cost_val < self.max_cost_usd:
+                self._record_conflict("cost_regression", new_conflicts)
+                self.cost_uncertain = True
+            else:
+                self.max_cost_usd = cost_val
+        else:
+            self.cost_uncertain = True
+            if self.max_cost_usd is not None and is_final:
+                self.cost_missing_on_final_snapshot = True
+
+        # 2. Billing & plane monotonicity (never regress metered spend to free/cli/local).
+        in_is_metered = bool(
+            (in_reported and isinstance(in_cost, (int, float)) and float(in_cost) > 0.0)
+            or in_billing in _METERED_BILLING_CLASSES
+            or in_canon_plane == "api"
+        )
+        prior_planes = list(self.observed_planes)
+        if in_canon_plane is not None and in_canon_plane not in self.observed_planes:
+            self.observed_planes.append(in_canon_plane)
+        if in_billing != "unknown" and in_billing not in self.observed_billing_classes:
+            self.observed_billing_classes.append(in_billing)
+
+        if self.ever_metered:
+            if in_billing in _ZERO_COST_BILLING_CLASSES:
+                self._record_conflict("billing_regression", new_conflicts)
+                self.cost_uncertain = True
+            if in_canon_plane in {"cli", "local"}:
+                self._record_conflict("plane_conflict", new_conflicts)
+                self.cost_uncertain = True
+        elif in_canon_plane is not None and prior_planes and in_canon_plane not in prior_planes:
+            # Allow upward cli -> api failover; flag unexpected local transitions.
+            if in_canon_plane == "local" or "local" in prior_planes:
+                self._record_conflict("plane_conflict", new_conflicts)
+                self.cost_uncertain = True
+
+        self.ever_metered = self.ever_metered or in_is_metered
+        if self.ever_metered:
+            self.latest_billing_class = "metered_api"
+        elif in_billing != "unknown":
+            self.latest_billing_class = in_billing
+
+        if not (self.ever_metered and in_canon_plane in {"cli", "local"}):
+            if isinstance(in_plane_raw, str) and in_plane_raw:
+                self.latest_plane = in_plane_raw
+        if isinstance(in_model, str) and in_model:
+            self.latest_model = in_model
+        if isinstance(in_route, str) and in_route:
+            self.latest_route = in_route
+
+        # 3. Cumulative token monotonicity.
+        for key in _USAGE_INT_FIELDS:
+            if key in receipt and isinstance(receipt[key], int):
+                val = int(receipt[key])
+                if key in self.max_tokens and val < self.max_tokens[key]:
+                    self._record_conflict(f"{key}_regression", new_conflicts)
+                    self.cost_uncertain = True
+                else:
+                    self.max_tokens[key] = val
+
+        if in_reported and not new_conflicts and not self.conflicts:
+            if is_final:
+                self.cost_uncertain = False
+                self.cost_missing_on_final_snapshot = False
+            else:
+                self.cost_uncertain = True
+        else:
+            self.cost_uncertain = True
+
+        return new_conflicts
+
+    def mark_uncertain(self) -> None:
+        self.cost_uncertain = True
+
+    def to_receipt(self, *, observed_stop_reason: str | None = None) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "model": self.latest_model,
+            "cost_usd": self.max_cost_usd,
+            "observed_cost_lower_bound_usd": self.max_cost_usd,
+            "cost_reported": self.max_cost_usd is not None,
+            "cost_uncertain": self.cost_uncertain or (self.max_cost_usd is None),
+            "cost_accounting_mode": _COST_ACCOUNTING_MODE,
+            "cost_missing_on_final_snapshot": self.cost_missing_on_final_snapshot,
+            "billing_class": self.latest_billing_class,
+            "upstream_plane": self.latest_plane,
+            "upstream_route": self.latest_route,
+            "observed_planes": list(self.observed_planes),
+            "observed_billing_classes": list(self.observed_billing_classes),
+            "receipt_conflicts": list(self.conflicts),
+        }
+        for key, val in self.max_tokens.items():
+            out[key] = val
+        if observed_stop_reason:
+            out["observed_stop_reason"] = observed_stop_reason
+        return out
+
+
 def _build_result(
     outcome: RelayOutcome,
     *,
@@ -1143,17 +1315,45 @@ def _build_result(
     fallback_session: str | None = None,
     last_relay_status: str | None = None,
     poll_exhausted: bool = False,
+    receipt_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    receipt = dict(outcome.receipt) if outcome.receipt else _default_receipt()
+    if receipt_override is not None:
+        receipt = dict(receipt_override)
+    else:
+        receipt = dict(outcome.receipt) if outcome.receipt else _default_receipt()
     relay_job_id = outcome.job_id or fallback_job_id
     relay_session = outcome.session or fallback_session
     unforwarded = [str(item) for item in unforwarded_constraints if item]
+    cost_usd = receipt.get("cost_usd")
+    cost_reported = bool(receipt.get("cost_reported", cost_usd is not None))
+    observed_lower_bound = receipt.get("observed_cost_lower_bound_usd", cost_usd)
+    cost_uncertain = bool(receipt.get("cost_uncertain", cost_usd is None))
+    observed_planes = list(
+        receipt.get("observed_planes")
+        or (
+            [_canonical_plane(receipt["upstream_plane"])]
+            if isinstance(receipt.get("upstream_plane"), str) and receipt["upstream_plane"]
+            else []
+        )
+    )
+    observed_billing = list(
+        receipt.get("observed_billing_classes")
+        or (
+            [receipt["billing_class"]]
+            if receipt.get("billing_class") not in (None, "unknown")
+            else []
+        )
+    )
+    receipt_conflicts = list(receipt.get("receipt_conflicts") or [])
 
     relay_receipt: dict[str, Any] = {
         "hop_plane": "sky_relay",
         "receipt_provenance": "relay_reported_unverified",
         "cost_verified": False,
         "route_verified": False,
+        "cost_accounting_mode": receipt.get(
+            "cost_accounting_mode", _COST_ACCOUNTING_MODE
+        ),
         "forwarded_fields": ["prompt"],
         "unforwarded_host_constraints": unforwarded,
         "constraints_certified": False,
@@ -1166,8 +1366,16 @@ def _build_result(
         "upstream_route": receipt.get("upstream_route"),
         "model": receipt.get("model"),
         "billing_class": receipt.get("billing_class", "unknown"),
-        "cost_usd": receipt.get("cost_usd"),
-        "cost_reported": bool(receipt.get("cost_reported", False)),
+        "cost_usd": cost_usd,
+        "observed_cost_lower_bound_usd": observed_lower_bound,
+        "cost_reported": cost_reported,
+        "cost_uncertain": cost_uncertain,
+        "cost_missing_on_final_snapshot": bool(
+            receipt.get("cost_missing_on_final_snapshot", False)
+        ),
+        "observed_planes": observed_planes,
+        "observed_billing_classes": observed_billing,
+        "receipt_conflicts": receipt_conflicts,
         "polls": int(polls),
     }
     if outcome.error_reason:
@@ -1197,8 +1405,10 @@ def _build_result(
         "stop_reason": outcome.stop_reason,
         "plane": "sky_relay",
         "billing_class": receipt.get("billing_class", "unknown"),
-        "cost_usd": receipt.get("cost_usd"),
-        "cost_reported": bool(receipt.get("cost_reported", False)),
+        "cost_usd": cost_usd,
+        "observed_cost_lower_bound_usd": observed_lower_bound,
+        "cost_reported": cost_reported,
+        "cost_uncertain": cost_uncertain,
         "admission": admission,
         "relay_job_id": relay_job_id,
         "relay_session_id": session_id,
@@ -1399,8 +1609,13 @@ async def ask(
             )
 
         # Post-dispatch guard: no parsing/interpretation error may escape ask().
+        ledger = _RelayReceiptLedger()
+        expected_job_id: str | None = None
+        expected_named_session: str | None = None
+        polls = 0
         try:
             if not _header_session_matches(agent_response, session_id):
+                ledger.mark_uncertain()
                 return _build_result(
                     _malformed(
                         "header_session_id_mismatch",
@@ -1415,6 +1630,7 @@ async def ask(
                     admission="uncertain",
                     polls=0,
                     unforwarded_constraints=unforwarded_constraints,
+                    receipt_override=ledger.to_receipt(),
                 )
 
             try:
@@ -1422,6 +1638,7 @@ async def ask(
                     agent_response, expected_rpc_id=call_id
                 )
             except (ValueError, TypeError, json.JSONDecodeError):
+                ledger.mark_uncertain()
                 return _build_result(
                     _malformed(
                         "invalid_agent_response_json",
@@ -1435,6 +1652,7 @@ async def ask(
                     admission="uncertain",
                     polls=0,
                     unforwarded_constraints=unforwarded_constraints,
+                    receipt_override=ledger.to_receipt(),
                 )
 
             outcome = _interpret(
@@ -1442,6 +1660,15 @@ async def ask(
                 expected_session_id=session_id,
                 require_jsonrpc=True,
             )
+            if outcome.error_reason is None and outcome.kind not in {"malformed", "error"}:
+                ledger.observe_valid_snapshot(
+                    outcome.receipt, is_final=(not outcome.pollable)
+                )
+            else:
+                if _has_validated_snapshot_receipt(outcome):
+                    ledger.observe_valid_snapshot(outcome.receipt, is_final=False)
+                ledger.mark_uncertain()
+
             if not outcome.pollable or outcome.job_id is None:
                 admission_state: Literal["confirmed", "uncertain"] = (
                     "uncertain"
@@ -1454,6 +1681,9 @@ async def ask(
                     admission=admission_state,
                     polls=0,
                     unforwarded_constraints=unforwarded_constraints,
+                    receipt_override=ledger.to_receipt(
+                        observed_stop_reason=outcome.receipt.get("observed_stop_reason")
+                    ),
                 )
 
             # Phase 3 (confirmed admission): bounded polling of exact remote job_id.
@@ -1461,7 +1691,6 @@ async def ask(
             expected_env_session_id = outcome.session_id
             expected_named_session = outcome.session
             last_outcome = outcome
-            polls = 0
 
             while polls < _MAX_POLLS and time.monotonic() < deadline:
                 polls += 1
@@ -1485,6 +1714,7 @@ async def ask(
                         session_id,
                     )
                 except httpx.TimeoutException:
+                    ledger.mark_uncertain()
                     return _build_result(
                         _transport_failure_outcome(
                             reason="poll_timeout",
@@ -1496,7 +1726,6 @@ async def ask(
                             job_id=expected_job_id,
                             session_id=session_id,
                             session=expected_named_session,
-                            receipt=last_outcome.receipt,
                         ),
                         session_id=session_id,
                         admission="confirmed",
@@ -1505,8 +1734,10 @@ async def ask(
                         fallback_job_id=expected_job_id,
                         fallback_session=expected_named_session,
                         last_relay_status=last_outcome.status,
+                        receipt_override=ledger.to_receipt(),
                     )
                 except Exception:
+                    ledger.mark_uncertain()
                     return _build_result(
                         _transport_failure_outcome(
                             reason="poll_transport_error",
@@ -1518,7 +1749,6 @@ async def ask(
                             job_id=expected_job_id,
                             session_id=session_id,
                             session=expected_named_session,
-                            receipt=last_outcome.receipt,
                         ),
                         session_id=session_id,
                         admission="confirmed",
@@ -1527,9 +1757,11 @@ async def ask(
                         fallback_job_id=expected_job_id,
                         fallback_session=expected_named_session,
                         last_relay_status=last_outcome.status,
+                        receipt_override=ledger.to_receipt(),
                     )
 
                 if not _header_session_matches(poll_response, session_id):
+                    ledger.mark_uncertain()
                     return _build_result(
                         _malformed(
                             "header_session_id_mismatch",
@@ -1541,7 +1773,6 @@ async def ask(
                             job_id=expected_job_id,
                             session_id=session_id,
                             session=expected_named_session,
-                            receipt=last_outcome.receipt,
                         ),
                         session_id=session_id,
                         admission="confirmed",
@@ -1550,6 +1781,7 @@ async def ask(
                         fallback_job_id=expected_job_id,
                         fallback_session=expected_named_session,
                         last_relay_status=last_outcome.status,
+                        receipt_override=ledger.to_receipt(),
                     )
 
                 try:
@@ -1557,6 +1789,7 @@ async def ask(
                         poll_response, expected_rpc_id=call_id
                     )
                 except (ValueError, TypeError, json.JSONDecodeError):
+                    ledger.mark_uncertain()
                     return _build_result(
                         _malformed(
                             "invalid_poll_response_json",
@@ -1567,7 +1800,6 @@ async def ask(
                             job_id=expected_job_id,
                             session_id=session_id,
                             session=expected_named_session,
-                            receipt=last_outcome.receipt,
                         ),
                         session_id=session_id,
                         admission="confirmed",
@@ -1576,6 +1808,7 @@ async def ask(
                         fallback_job_id=expected_job_id,
                         fallback_session=expected_named_session,
                         last_relay_status=last_outcome.status,
+                        receipt_override=ledger.to_receipt(),
                     )
 
                 outcome = _interpret(
@@ -1600,7 +1833,54 @@ async def ask(
                         job_id=expected_job_id,
                         session_id=session_id,
                         session=expected_named_session,
-                        receipt=outcome.receipt,
+                    )
+
+                # Invalid/mismatched/error polls must NEVER overwrite or erase prior spend.
+                if outcome.error_reason is not None or outcome.kind in {"malformed", "error"}:
+                    if _has_validated_snapshot_receipt(outcome):
+                        ledger.observe_valid_snapshot(outcome.receipt, is_final=False)
+                    ledger.mark_uncertain()
+                    return _build_result(
+                        outcome,
+                        session_id=session_id,
+                        admission="confirmed",
+                        polls=polls,
+                        unforwarded_constraints=unforwarded_constraints,
+                        fallback_job_id=expected_job_id,
+                        fallback_session=expected_named_session,
+                        last_relay_status=last_outcome.status,
+                        receipt_override=ledger.to_receipt(
+                            observed_stop_reason=outcome.receipt.get(
+                                "observed_stop_reason"
+                            )
+                        ),
+                    )
+
+                poll_conflicts = ledger.observe_valid_snapshot(
+                    outcome.receipt, is_final=(outcome.kind != "pollable")
+                )
+                if poll_conflicts:
+                    conflict_outcome = _malformed(
+                        poll_conflicts[0],
+                        stop_reason="relay_receipt_conflict",
+                        text=(
+                            "Sky relay returned a conflicting receipt across polls; "
+                            "preserving conservative observed cost lower bound and failing closed."
+                        ),
+                        job_id=expected_job_id,
+                        session_id=session_id,
+                        session=expected_named_session,
+                    )
+                    return _build_result(
+                        conflict_outcome,
+                        session_id=session_id,
+                        admission="confirmed",
+                        polls=polls,
+                        unforwarded_constraints=unforwarded_constraints,
+                        fallback_job_id=expected_job_id,
+                        fallback_session=expected_named_session,
+                        last_relay_status=last_outcome.status,
+                        receipt_override=ledger.to_receipt(),
                     )
 
                 if outcome.kind == "pollable":
@@ -1615,8 +1895,10 @@ async def ask(
                     unforwarded_constraints=unforwarded_constraints,
                     fallback_job_id=expected_job_id,
                     fallback_session=expected_named_session,
+                    receipt_override=ledger.to_receipt(),
                 )
 
+            ledger.mark_uncertain()
             return _build_result(
                 last_outcome,
                 session_id=session_id,
@@ -1626,10 +1908,12 @@ async def ask(
                 fallback_job_id=expected_job_id,
                 fallback_session=expected_named_session,
                 poll_exhausted=True,
+                receipt_override=ledger.to_receipt(),
             )
         except asyncio.CancelledError:
             raise
         except Exception:
+            ledger.mark_uncertain()
             return _build_result(
                 _transport_failure_outcome(
                     reason="post_dispatch_unexpected_error",
@@ -1638,10 +1922,15 @@ async def ask(
                         "Sky relay encountered an unexpected error after dispatch; "
                         "remote admission is uncertain. Not retrying or invoking metered fallback."
                     ),
+                    job_id=expected_job_id,
                     session_id=session_id,
+                    session=expected_named_session,
                 ),
                 session_id=session_id,
-                admission="uncertain",
-                polls=0,
+                admission="confirmed" if expected_job_id else "uncertain",
+                polls=polls,
                 unforwarded_constraints=unforwarded_constraints,
+                fallback_job_id=expected_job_id,
+                fallback_session=expected_named_session,
+                receipt_override=ledger.to_receipt(),
             )
