@@ -49,8 +49,39 @@ _METERED_BILLING_CLASSES: frozenset[str] = frozenset(
 _ALLOWED_BILLING_CLASSES: frozenset[str] = (
     _ZERO_COST_BILLING_CLASSES | _METERED_BILLING_CLASSES | frozenset({"unknown"})
 )
+_SUPPORTED_MCP_PROTOCOL_VERSIONS: frozenset[str] = frozenset(
+    {"2025-03-26", "2025-06-18", "2024-11-05"}
+)
+_CRITICAL_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "stop_reason",
+        "job_id",
+        "session_id",
+        "mcp_session_id",
+        "session",
+        "continue_token",
+        "text",
+        "model",
+        "cost_usd",
+        "billing_class",
+        "plane",
+        "resolved_plane",
+        "effective_plane",
+        "route",
+        "orchestration",
+        "mission",
+        "autonomy",
+        "reattach",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+    }
+)
 _LOCAL_PLANES: frozenset[str] = frozenset({"local", "free_local", "offline_local"})
 _METERED_PLANES: frozenset[str] = frozenset({"api", "xai_api_key", "metered_api"})
+_CLI_PLANES: frozenset[str] = frozenset({"cli", "grok_build", "build"})
+_RELAY_PLANES: frozenset[str] = frozenset({"sky_relay", "relay"})
 _USAGE_INT_FIELDS: tuple[str, ...] = ("input_tokens", "output_tokens", "total_tokens")
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
@@ -214,6 +245,43 @@ def _validate_optional_str_id(
     return _validate_exact_str(raw, pattern=pattern, max_len=max_len)
 
 
+def _canonical_plane(value: str) -> str:
+    norm = value.strip().casefold()
+    if norm in _METERED_PLANES:
+        return "api"
+    if norm in _CLI_PLANES:
+        return "cli"
+    if norm in _LOCAL_PLANES:
+        return "local"
+    if norm in _RELAY_PLANES:
+        return "sky_relay"
+    return norm
+
+
+def _strict_json_equal(a: Any, b: Any) -> bool:
+    """Compare JSON values requiring strict type equality (bool != int, None != str)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return set(a) == set(b) and all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(
+            _strict_json_equal(x, y) for x, y in zip(a, b, strict=True)
+        )
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if type(a) is type(b):
+            return bool(a == b)
+        try:
+            fa = float(a)
+            fb = float(b)
+        except (OverflowError, ValueError, TypeError):
+            return False
+        return math.isfinite(fa) and math.isfinite(fb) and fa == fb
+    return type(a) is type(b) and bool(a == b)
+
+
 def _extract_receipt(body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     """Extract and cross-check observed relay receipt fields without overflow or leaks."""
     receipt = _default_receipt()
@@ -249,7 +317,7 @@ def _extract_receipt(body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     receipt["cost_usd"] = cost_usd
     receipt["cost_reported"] = cost_reported
 
-    # 3. Plane fields (optional, non-secret, consistent across resolved/effective).
+    # 3. Plane fields (optional, non-secret, coherent across plane/resolved/effective).
     plane_values: dict[str, str] = {}
     for key in ("resolved_plane", "effective_plane", "plane"):
         if key in body and body[key] is not None:
@@ -257,12 +325,10 @@ def _extract_receipt(body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
             if not ok or val is None:
                 return _default_receipt(), f"invalid_{key}"
             plane_values[key] = val.casefold()
-    if (
-        "resolved_plane" in plane_values
-        and "effective_plane" in plane_values
-        and plane_values["resolved_plane"] != plane_values["effective_plane"]
-    ):
+    canonical_planes = {_canonical_plane(v) for v in plane_values.values()}
+    if len(canonical_planes) > 1:
         return _default_receipt(), "contradictory_plane_fields"
+    canon_plane = next(iter(canonical_planes)) if canonical_planes else None
     upstream_plane = (
         plane_values.get("resolved_plane")
         or plane_values.get("effective_plane")
@@ -310,25 +376,24 @@ def _extract_receipt(body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         billing_class = explicit_billing
     elif cost_reported and cost_usd is not None and cost_usd > 0.0:
         billing_class = "metered_api"
-    elif upstream_plane in _METERED_PLANES:
+    elif canon_plane == "api":
         billing_class = "metered_api"
     elif cost_reported and cost_usd == 0.0:
         billing_class = "relay"
     else:
         billing_class = "unknown"
 
-    # Cross-check billing_class / upstream_plane / cost_usd contradictions.
+    # Cross-check billing_class / canonical plane / cost_usd contradictions.
     if cost_reported and cost_usd is not None and cost_usd > 0.0:
         if billing_class in _ZERO_COST_BILLING_CLASSES:
             return _default_receipt(), "contradictory_billing_and_cost"
-        if upstream_plane in _LOCAL_PLANES:
+        if canon_plane == "local":
             return _default_receipt(), "contradictory_plane_and_cost"
-    if billing_class in _METERED_BILLING_CLASSES and upstream_plane in _LOCAL_PLANES:
+    if canon_plane == "api" and billing_class in _ZERO_COST_BILLING_CLASSES:
         return _default_receipt(), "contradictory_billing_and_plane"
-    if (
-        billing_class in {"local", "free_local", "subscription", "free"}
-        and upstream_plane in _METERED_PLANES
-    ):
+    if canon_plane == "local" and billing_class in _METERED_BILLING_CLASSES:
+        return _default_receipt(), "contradictory_billing_and_plane"
+    if canon_plane == "cli" and billing_class in {"local", "free_local"}:
         return _default_receipt(), "contradictory_billing_and_plane"
 
     receipt["billing_class"] = billing_class
@@ -383,15 +448,21 @@ def _check_nested_status_contradictions(body: dict[str, Any], status: str) -> st
                 return "contradictory_mission_status"
             if status in _TRUTHFUL_TERMINAL_STATUSES and m_norm == "complete":
                 return "contradictory_mission_status"
-        if status == "complete" and mission.get("committed") is False:
-            return "contradictory_mission_committed"
+        if "committed" in mission and mission["committed"] is not None:
+            if not isinstance(mission["committed"], bool):
+                return "invalid_mission_committed_type"
+            if status == "complete" and mission["committed"] is False:
+                return "contradictory_mission_committed"
 
     autonomy = body.get("autonomy")
     if autonomy is not None:
         if not isinstance(autonomy, dict):
             return "invalid_autonomy_metadata"
-        if status == "complete" and autonomy.get("committed") is False:
-            return "contradictory_autonomy_committed"
+        if "committed" in autonomy and autonomy["committed"] is not None:
+            if not isinstance(autonomy["committed"], bool):
+                return "invalid_autonomy_committed_type"
+            if status == "complete" and autonomy["committed"] is False:
+                return "contradictory_autonomy_committed"
         a_status = autonomy.get("status")
         if isinstance(a_status, str) and a_status.strip():
             a_norm = a_status.strip().casefold()
@@ -559,15 +630,22 @@ def _extract_envelope(
                 return None, _malformed("non_object_content")
 
         if content_dict is not None and isinstance(structured, dict):
-            # Check EVERY shared key across text JSON and structuredContent.
+            # Require strict presence and type+value equality across representations.
             for key in sorted(set(content_dict) & set(structured)):
-                c_val = content_dict[key]
-                s_val = structured[key]
-                if c_val is not None and s_val is not None and c_val != s_val:
+                if not _strict_json_equal(content_dict[key], structured[key]):
                     safe_key = (
                         key if _SAFE_LABEL_RE.fullmatch(key) else "field"
                     )
                     return None, _malformed(f"contradictory_structured_field:{safe_key}")
+            for key in sorted(_CRITICAL_ENVELOPE_KEYS):
+                in_c = key in content_dict
+                in_s = key in structured
+                if in_c != in_s:
+                    present_val = content_dict[key] if in_c else structured[key]
+                    if present_val is not None:
+                        return None, _malformed(
+                            f"contradictory_structured_presence:{key}"
+                        )
             return {**content_dict, **structured}, None
         if isinstance(structured, dict):
             return structured, None
@@ -658,16 +736,14 @@ def _payload_from_response(
 
 
 def _validate_initialize_payload(payload: Any) -> bool:
-    """Require a valid MCP initialize result with protocolVersion and serverInfo."""
+    """Require a supported MCP protocolVersion, serverInfo name+version, and capabilities."""
     if not isinstance(payload, dict) or payload.get("error"):
         return False
     result = payload.get("result")
     if not isinstance(result, dict):
         return False
-    proto_ok, _ = _validate_exact_str(
-        result.get("protocolVersion"), pattern=_SAFE_LABEL_RE, max_len=64
-    )
-    if not proto_ok:
+    raw_proto = result.get("protocolVersion")
+    if not isinstance(raw_proto, str) or raw_proto.strip() not in _SUPPORTED_MCP_PROTOCOL_VERSIONS:
         return False
     server_info = result.get("serverInfo")
     if not isinstance(server_info, dict):
@@ -675,17 +751,13 @@ def _validate_initialize_payload(payload: Any) -> bool:
     name_ok, _ = _validate_exact_str(
         server_info.get("name"), pattern=_SAFE_MODEL_RE, max_len=128
     )
-    if not name_ok:
+    ver_ok, _ = _validate_exact_str(
+        server_info.get("version"), pattern=_SAFE_LABEL_RE, max_len=64
+    )
+    if not name_ok or not ver_ok:
         return False
-    if "version" in server_info and server_info["version"] is not None:
-        ver_ok, _ = _validate_exact_str(
-            server_info["version"], pattern=_SAFE_LABEL_RE, max_len=64
-        )
-        if not ver_ok:
-            return False
-    if "capabilities" in result and result["capabilities"] is not None:
-        if not isinstance(result["capabilities"], dict):
-            return False
+    if "capabilities" not in result or not isinstance(result["capabilities"], dict):
+        return False
     return True
 
 
@@ -819,6 +891,32 @@ def _interpret(
         )
 
     if status == "complete":
+        has_top_token = "continue_token" in body and body["continue_token"] is not None and (
+            not isinstance(body["continue_token"], str) or bool(body["continue_token"].strip())
+        )
+        raw_reattach = body.get("reattach")
+        has_nested_token = (
+            isinstance(raw_reattach, dict)
+            and "continue_token" in raw_reattach
+            and raw_reattach["continue_token"] is not None
+            and (
+                not isinstance(raw_reattach["continue_token"], str)
+                or bool(raw_reattach["continue_token"].strip())
+            )
+        )
+        if has_top_token or has_nested_token:
+            return _malformed(
+                "contradictory_complete_continue_token",
+                stop_reason="relay_malformed_response",
+                text=(
+                    "Sky relay returned status=complete alongside a continue_token; "
+                    "failing closed."
+                ),
+                job_id=job_id,
+                session_id=resolved_env_sid,
+                session=env_session,
+                receipt=receipt,
+            )
         done_text = _clean_text(body.get("text"))
         if not done_text:
             return _malformed(

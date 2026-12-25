@@ -3700,24 +3700,28 @@ async def _run_unified(
     async def _call(target: Literal["cli", "api"], call_prompt: str) -> dict[str, Any]:
         target_model = model or _lead_model(catalogs, target)
         if target == "api":
-            if is_cloudrun_runtime() and model is None and max_output_tokens is None:
-                unforwarded: list[str] = []
-                if plane != "auto":
-                    unforwarded.append("requested_plane")
-                if effort is not None:
-                    unforwarded.append("effort")
-                if max_turns != 1:
-                    unforwarded.append("max_turns")
-                if not agentic or not (allow_web and allow_x_search and allow_code):
-                    unforwarded.append("tool_flags")
-                if system_context:
-                    unforwarded.append("system_context")
+            _require_metered_api_enabled()
+            await enforce_caller_budget(STATE)
+            relay_eligible = (
+                is_cloudrun_runtime()
+                and plane == "auto"
+                and fallback_policy == "cross_plane"
+                and model is None
+                and effort is None
+                and max_output_tokens is None
+                and agentic
+                and allow_web
+                and allow_x_search
+                and allow_code
+                and not system_context
+            )
+            if relay_eligible:
+                unforwarded = ["max_turns"] if max_turns != 1 else []
                 relayed = await ask_sky_relay(
                     call_prompt, unforwarded_constraints=unforwarded
                 )
                 if relayed is not None:
                     return relayed
-            _require_metered_api_enabled()
             api_effort = {
                 "none": None,
                 "minimal": "low",

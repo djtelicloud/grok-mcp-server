@@ -6,12 +6,13 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from unigrok_public import server, sky_relay, xai_api
+from unigrok_public import caller_budget, identity, server, sky_relay, xai_api
 from unigrok_public.caller_contract import (
     cli_failure_next,
     intake_caller_prompt,
@@ -334,13 +335,13 @@ async def _run_hosted_unified(prompt: str) -> dict[str, Any]:
         prompt,
         model=None,
         effort=None,
-        plane="api",
-        fallback_policy="same_plane",
-        agentic=False,
+        plane="auto",
+        fallback_policy="cross_plane",
+        agentic=True,
         max_turns=1,
-        allow_web=False,
-        allow_x_search=False,
-        allow_code=False,
+        allow_web=True,
+        allow_x_search=True,
+        allow_code=True,
     )
 
 
@@ -1063,7 +1064,7 @@ def test_public_mcp_agent_entrypoint_sky_relay_truth_and_receipts(
         assert to_body["stop_reason"] == "relay_timeout"
         assert to_body["admission"] == "uncertain"
 
-        # 6. Pure Q&A short-circuit through /mcp also stays truthful on nonterminal running.
+        # 6. Exhausted running job via /mcp stays truthful and marks local poll unsupported.
         qa_running = {"status": "running", "job_id": "sky-qa-run", "session_id": "session-1"}
         _RelayHttp.posts = []
         _RelayHttp.handler = _make_scripted_handler(
@@ -1071,7 +1072,7 @@ def test_public_mcp_agent_entrypoint_sky_relay_truth_and_receipts(
             poll_replies=[qa_running, qa_running],
         )
         qa_body = _call_public_mcp_agent(
-            client, headers, mcp_sid, 21, "what is the hosted relay state?"
+            client, headers, mcp_sid, 21, "report hosted relay running status"
         )
         assert counters["api_calls"] == 0
         assert _tool_call_names() == ["agent", "agent_result", "agent_result"]
@@ -1452,7 +1453,7 @@ async def test_sky_relay_redacts_secrets_and_blocks_arbitrary_mission_propagatio
     assert cleaned["relay_receipt"]["route_verified"] is False
     assert cleaned["relay_receipt"]["forwarded_fields"] == ["prompt"]
     assert cleaned["relay_receipt"]["constraints_certified"] is False
-    assert "tool_flags" in cleaned["relay_receipt"]["unforwarded_host_constraints"]
+    assert cleaned["relay_receipt"]["unforwarded_host_constraints"] == []
 
 
 @pytest.mark.asyncio
@@ -1465,13 +1466,13 @@ async def test_sky_relay_skipped_when_host_pins_model_or_output_cap(
         "pinned model request",
         model="grok-4.7",
         effort=None,
-        plane="api",
-        fallback_policy="same_plane",
-        agentic=False,
+        plane="auto",
+        fallback_policy="cross_plane",
+        agentic=True,
         max_turns=1,
-        allow_web=False,
-        allow_x_search=False,
-        allow_code=False,
+        allow_web=True,
+        allow_x_search=True,
+        allow_code=True,
     )
     assert _RelayHttp.posts == []
     assert counters["api_calls"] == 1
@@ -1482,6 +1483,304 @@ async def test_sky_relay_skipped_when_host_pins_model_or_output_cap(
         "capped token request",
         model=None,
         effort=None,
+        plane="auto",
+        fallback_policy="cross_plane",
+        agentic=True,
+        max_turns=1,
+        allow_web=True,
+        allow_x_search=True,
+        allow_code=True,
+        max_output_tokens=64,
+    )
+    assert _RelayHttp.posts == []
+    assert counters["api_calls"] == 1
+    assert capped["resolved_plane"] == "api"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,text_env,structured_env",
+    [
+        (
+            "stop_reason_error_vs_null",
+            {"status": "complete", "job_id": "j1", "text": "ok", "stop_reason": "error"},
+            {"status": "complete", "job_id": "j1", "text": "ok", "stop_reason": None},
+        ),
+        (
+            "effective_plane_api_vs_null",
+            {"status": "complete", "job_id": "j1", "text": "ok", "effective_plane": "api"},
+            {"status": "complete", "job_id": "j1", "text": "ok", "effective_plane": None},
+        ),
+        (
+            "bool_cost_true_vs_int_one",
+            {"status": "complete", "job_id": "j1", "text": "ok", "cost_usd": True},
+            {"status": "complete", "job_id": "j1", "text": "ok", "cost_usd": 1},
+        ),
+        (
+            "stop_reason_error_vs_omitted",
+            {"status": "complete", "job_id": "j1", "text": "ok", "stop_reason": "error"},
+            {"status": "complete", "job_id": "j1", "text": "ok"},
+        ),
+    ],
+)
+async def test_sky_relay_rejects_null_presence_and_type_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    text_env: dict[str, Any],
+    structured_env: dict[str, Any],
+) -> None:
+    """Null vs non-null, missing key presence, and bool vs int conflicts fail closed."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            lambda rpc_id, _m: _RelayBody(
+                _tool_result(
+                    json.dumps(text_env),
+                    rpc_id=rpc_id,
+                    structured_content=structured_env,
+                ),
+                sse=True,
+            )
+        ],
+    )
+    got = await _run_hosted_unified(f"strict conflict {label}")
+    assert counters["api_calls"] == 0
+    assert got["status"] == "error"
+    assert got["stop_reason"] == "relay_malformed_response"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,extra",
+    [
+        (
+            "resolved_cli_plane_api_subscription",
+            {
+                "resolved_plane": "cli",
+                "plane": "api",
+                "billing_class": "subscription",
+                "cost_usd": 0.0,
+            },
+        ),
+        (
+            "plane_api_flat_rate_zero",
+            {"plane": "api", "billing_class": "flat_rate", "cost_usd": 0.0},
+        ),
+        (
+            "plane_api_relay_zero",
+            {"plane": "api", "billing_class": "relay", "cost_usd": 0.0},
+        ),
+    ],
+)
+async def test_sky_relay_enforces_plane_and_billing_coherence(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    extra: dict[str, Any],
+) -> None:
+    """Conflicting plane/resolved_plane or api+zero-cost flat-rate receipts fail closed."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": f"job-coh-{label}",
+                "session_id": "session-1",
+                "text": "Conflicting receipt.",
+                **extra,
+            }
+        ],
+    )
+    got = await _run_hosted_unified(f"coherence {label}")
+    assert counters["api_calls"] == 0
+    assert got["status"] == "error"
+    assert got["stop_reason"] == "relay_invalid_receipt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,init_result",
+    [
+        (
+            "unsupported_protocol_version",
+            {
+                "protocolVersion": "9999-bogus",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sky-relay", "version": "1.2.0"},
+            },
+        ),
+        (
+            "missing_server_version",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "sky-relay"},
+            },
+        ),
+        (
+            "missing_capabilities",
+            {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": {"name": "sky-relay", "version": "1.2.0"},
+            },
+        ),
+    ],
+)
+async def test_sky_relay_requires_supported_mcp_initialize_shape(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    init_result: dict[str, Any],
+) -> None:
+    """Unsupported protocolVersion or incomplete serverInfo/capabilities fails pre-dispatch."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[],
+        init_body=_RelayBody(
+            {"jsonrpc": "2.0", "id": 1, "result": init_result},
+            headers={"mcp-session-id": "session-1"},
+        ),
+    )
+    got = await _run_hosted_unified(f"init shape {label}")
+    assert _tool_call_names() == []
+    assert counters["api_calls"] == 1
+    assert got["resolved_plane"] == "api"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,extra,expected_reason",
+    [
+        (
+            "complete_with_continue_token",
+            {"continue_token": "ctok-unfinished-123"},
+            "contradictory_complete_continue_token",
+        ),
+        (
+            "mission_committed_int_zero",
+            {"mission": {"status": "complete", "committed": 0}},
+            "invalid_mission_committed_type",
+        ),
+        (
+            "autonomy_committed_int_zero",
+            {"autonomy": {"committed": 0}},
+            "invalid_autonomy_committed_type",
+        ),
+    ],
+)
+async def test_sky_relay_rejects_contradictory_complete_and_nonbool_committed(
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    extra: dict[str, Any],
+    expected_reason: str,
+) -> None:
+    """status=complete with continue_token or non-bool committed fails closed."""
+    counters = _configure_hosted_env(monkeypatch)
+    _RelayHttp.handler = _make_scripted_handler(
+        agent_replies=[
+            {
+                "status": "complete",
+                "job_id": f"job-{label}",
+                "session_id": "session-1",
+                "text": "Should not complete.",
+                **extra,
+            }
+        ],
+    )
+    got = await _run_hosted_unified(f"complete guard {label}")
+    assert counters["api_calls"] == 0
+    assert got["status"] == "error"
+    assert got["relay_receipt"]["error_reason"] == expected_reason
+
+
+@pytest.mark.asyncio
+async def test_sky_relay_enforces_metered_policy_budgets_and_constraints_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Disabled metered API, malformed/zero budgets, and disabled tools block relay pre-dispatch."""
+    counters = _configure_hosted_env(monkeypatch)
+    isolated_store = PublicStateStore(tmp_path / "budget-state.sqlite3")
+    monkeypatch.setattr(server, "STATE", isolated_store)
+
+    metered_reply = {
+        "status": "complete",
+        "job_id": "job-should-never-run",
+        "session_id": "session-1",
+        "text": "Should never be dispatched.",
+        "model": "grok-4.7",
+        "resolved_plane": "api",
+        "billing_class": "metered_api",
+        "cost_usd": 2.0,
+    }
+    _RelayHttp.handler = _make_scripted_handler(agent_replies=[metered_reply])
+
+    # 1. Local metered API disabled -> denied BEFORE relay dispatch (0 relay, 0 xAI).
+    monkeypatch.setattr(server, "METERED_API_ENABLED", False)
+    with pytest.raises(RuntimeError, match="disabled by server policy"):
+        await _run_hosted_unified("blocked by disabled metered policy")
+    assert _RelayHttp.posts == []
+    assert counters["api_calls"] == 0
+
+    # 2. Disabled metered API + explicit API/same-plane + disabled tools -> 0 relay, 0 xAI.
+    with pytest.raises(RuntimeError, match="disabled by server policy"):
+        await server._run_unified(
+            "explicit api disabled tools with metered off",
+            model=None,
+            effort=None,
+            plane="api",
+            fallback_policy="same_plane",
+            agentic=False,
+            max_turns=1,
+            allow_web=False,
+            allow_x_search=False,
+            allow_code=False,
+        )
+    assert _RelayHttp.posts == []
+    assert counters["api_calls"] == 0
+
+    # 3. Malformed UNIGROK_CALLER_BUDGETS -> denied BEFORE relay dispatch (0 relay, 0 xAI).
+    monkeypatch.setattr(server, "METERED_API_ENABLED", True)
+    monkeypatch.setenv("UNIGROK_CALLER_BUDGETS", "not-valid-json")
+    with pytest.raises(caller_budget.CallerBudgetConfigurationError):
+        await _run_hosted_unified("malformed budget config")
+    assert _RelayHttp.posts == []
+    assert counters["api_calls"] == 0
+
+    # 4. Canonical OAuth principal with $0 caller budget -> CallerBudgetExceeded pre-dispatch.
+    issuer = "https://auth.example.test"
+    monkeypatch.setenv("UNIGROK_OAUTH_AUTHORIZATION_SERVERS", issuer)
+    principal = (
+        "oauth:"
+        f"{quote(issuer, safe='-._~')}:"
+        f"{quote('user:123456', safe='-._~')}"
+    )
+    monkeypatch.setenv("UNIGROK_CALLER_BUDGETS", json.dumps({principal: 0}))
+    token = identity.set_active_principal(principal)
+    try:
+        with pytest.raises(caller_budget.CallerBudgetExceeded):
+            await _run_hosted_unified("zero budget principal")
+        assert _RelayHttp.posts == []
+        assert counters["api_calls"] == 0
+
+        # Same zero-budget principal through public agent() entry point also blocks pre-dispatch.
+        monkeypatch.setattr(server, "AUTONOMY_ENABLED", False)
+        monkeypatch.setattr(server, "MISSION_V2_ENABLED", False)
+        monkeypatch.setattr(server, "SHADOW_DONE_VOTE", False)
+        monkeypatch.setattr(server, "CHAT_MEMORY_ALWAYS", False)
+        agent_denied = await server.agent(task="zero budget hosted relay request")
+        assert agent_denied["status"] == "error"
+        assert agent_denied["error_type"] == "CallerBudgetExceeded"
+        assert _RelayHttp.posts == []
+        assert counters["api_calls"] == 0
+    finally:
+        identity.reset_active_principal(token)
+
+    # 5. Explicit plane='api' / same_plane / disabled tools with metered API enabled declines
+    # bare-prompt relay pre-dispatch (0 relay posts) and runs only on permitted xAI route.
+    monkeypatch.delenv("UNIGROK_CALLER_BUDGETS", raising=False)
+    direct_api = await server._run_unified(
+        "explicit api same_plane toolless",
+        model=None,
+        effort=None,
         plane="api",
         fallback_policy="same_plane",
         agentic=False,
@@ -1489,8 +1788,7 @@ async def test_sky_relay_skipped_when_host_pins_model_or_output_cap(
         allow_web=False,
         allow_x_search=False,
         allow_code=False,
-        max_output_tokens=64,
     )
     assert _RelayHttp.posts == []
     assert counters["api_calls"] == 1
-    assert capped["resolved_plane"] == "api"
+    assert direct_api["resolved_plane"] == "api"
